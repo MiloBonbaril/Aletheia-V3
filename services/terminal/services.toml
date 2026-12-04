@@ -186,9 +186,12 @@ cmd = [
 # The same model after two DPO rounds on the SFT (LLM_RESEARCH, 2026-11-23, candidate): it keeps
 # silent between humans and obeys "tais-toi" more often, calls set_mood and get_from_memory more
 # often. Same Q4_K_M export without imatrix, same settings as llama-server-aletheia-qwen.
-# Speculative decoding with the MTP head built into the file (LLM_RESEARCH train/mtp_bench.py,
-# 2026-12-04): 196 → 278 tok/s on 60 eval-v2 turns, +0.4 GB VRAM. n-max 2 is the fastest (3: ×1.36,
-# 4: ×1.30); --spec-draft-p-min and a Q8_0/F16 MTP layer measured no gain.
+# Speculative decoding with the MTP head built into the file. The head is retrained on the outputs
+# of this model (LLM_RESEARCH train/mtp_train.py, 2026-12-04); the rest of the file is identical to
+# aletheia-dpo2-Q4_K_M.gguf, and the outputs without MTP are the same. On 60 eval-v2 turns
+# (train/mtp_bench.py, same session): 182 tok/s without MTP, 254 with the original head (n-max 2),
+# 304 with the retrained head at n-max 4 (+20 %). n-max 3 gives 299, 2 gives 294, 5 gives 283.
+# Roll back: the file aletheia-dpo2-Q4_K_M.gguf with --spec-draft-n-max 2.
 [[service]]
 name = "llama-server-aletheia-qwen-dpo"
 group = "Cognition"
@@ -199,7 +202,7 @@ ready_tcp = "127.0.0.1:8080"
 note = "Qwen3.5 4B + LoRA Aletheia + DPO tour 2, Q4_K_M. Set TEMPERATURE=0.1 in the .env of lobe_frontal. Do not start it with another server on port 8080."
 cmd = [
   "/home/milo/.local/bin/llama-server",
-  "-m", "/mnt/forge/dev/LLM_RESEARCH/train/out/dpo2/run/gguf/aletheia-dpo2-Q4_K_M.gguf",
+  "-m", "/mnt/forge/dev/LLM_RESEARCH/train/out/dpo2/run/gguf/aletheia-dpo2-mtp-r1-Q4_K_M.gguf",
   "-ngl", "all",
   "-c", "32768",
   "-fa", "on",
@@ -207,7 +210,7 @@ cmd = [
   "--jinja",
   "--temp", "0.1",
   "--spec-type", "draft-mtp",
-  "--spec-draft-n-max", "2",
+  "--spec-draft-n-max", "4",
   "--host", "127.0.0.1",
   "--port", "8080",
 ]
