@@ -191,7 +191,11 @@ cmd = [
 # aletheia-dpo2-Q4_K_M.gguf, and the outputs without MTP are the same. On 60 eval-v2 turns
 # (train/mtp_bench.py, same session): 182 tok/s without MTP, 254 with the original head (n-max 2),
 # 304 with the retrained head at n-max 4 (+20 %). n-max 3 gives 299, 2 gives 294, 5 gives 283.
-# Roll back: the file aletheia-dpo2-Q4_K_M.gguf with --spec-draft-n-max 2.
+# Since 2026-12-08 the file is DPO tour 2 + 200 RL steps (GRPO, action reward then pairwise duels
+# judged by d1.3-ultra; LLM_RESEARCH train/out/rl/rl2), same export and same MTP head r1. Held-out
+# eval vs the DPO file: 85 % right action vs 77 %, get_from_memory 80 % vs 74 %, stay_silent 83 %
+# vs 93 %. Smoke test: 246 tok/s, 48/96 drafts accepted (single reply).
+# Roll back: aletheia-dpo2-mtp-r1-Q4_K_M.gguf (LLM_RESEARCH train/out/dpo2/run/gguf), same flags.
 [[service]]
 name = "llama-server-aletheia-qwen-dpo"
 group = "Cognition"
@@ -199,10 +203,10 @@ kind = "process"
 cwd = "."
 depends_on = []
 ready_tcp = "127.0.0.1:8080"
-note = "Qwen3.5 4B + LoRA Aletheia + DPO tour 2, Q4_K_M. Set TEMPERATURE=0.1 in the .env of lobe_frontal. Do not start it with another server on port 8080."
+note = "Qwen3.5 4B + LoRA Aletheia + DPO tour 2 + RL (rl2), Q4_K_M. Set TEMPERATURE=0.1 in the .env of lobe_frontal. Do not start it with another server on port 8080."
 cmd = [
   "/home/milo/.local/bin/llama-server",
-  "-m", "/mnt/forge/dev/LLM_RESEARCH/train/out/dpo2/run/gguf/aletheia-dpo2-mtp-r1-Q4_K_M.gguf",
+  "-m", "/mnt/forge/dev/LLM_RESEARCH/train/out/rl/rl2/gguf/aletheia-rl2-mtp-r1-Q4_K_M.gguf",
   "-ngl", "all",
   "-c", "32768",
   "-fa", "on",

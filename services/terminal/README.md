@@ -185,7 +185,7 @@ that rule for every profile.
   `llama-server` (Gemma) is the one in the profiles. Start another one by hand in its place.
   `llama-server-aletheia` is LFM3 1.7B with the Aletheia LoRA, and `llama-server-aletheia-qwen`
   is Qwen3.5 4B with the Aletheia LoRA, trained with QAT for its Q4_K_M file;
-  `llama-server-aletheia-qwen-dpo` is the same model after DPO (candidate), with speculative
+  `llama-server-aletheia-qwen-dpo` is the same model after DPO and 200 RL steps (candidate), with speculative
   decoding by its MTP head, retrained on the outputs of the model (about 1.7× faster generation): set
   `TEMPERATURE=0.1` in `services/lobe_frontal/.env` before you start `lobe_frontal` with either.
 - `io_yeux` / `io_yeux_lfm`: the same screen capture. `io_yeux_lfm` sends the screen to
