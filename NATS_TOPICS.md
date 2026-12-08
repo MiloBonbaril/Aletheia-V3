@@ -254,7 +254,9 @@ thus the reply also confirms the earlier writes of the same publisher.
 #### `hippocampe.rag.query`
 
 An active search in the RAG memory. The `get_from_memory` tool of the LLM uses it. Request-reply,
-with a timeout of 5 s.
+with a timeout of 5 s. The hippocampe always replies, also when the payload or the encoder fails:
+then `result` is `No relevant recent memories found.`. The active threshold is
+`RAG_ACTIVE_SCORE_THRESHOLD` (0.3 by default). It is lower than the passive threshold.
 
 - **Payload (JSON):**
   ```json
@@ -272,7 +274,8 @@ with a timeout of 5 s.
 #### `hippocampe.rag.add`
 
 Add one memory to the RAG store. The `save_to_memory` tool of the LLM uses it. Request-reply, with a
-timeout of 5 s.
+timeout of 5 s. The hippocampe always replies. On a failure, `result` starts with
+`Error saving memory:`.
 
 - **Payload (JSON):**
   ```json

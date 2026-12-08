@@ -34,7 +34,8 @@ POSTGRES_DB = os.getenv("POSTGRES_DB", "hippocampe")
 
 QDRANT_URL = os.getenv("QDRANT_URL", "localhost")
 QDRANT_PORT = int(os.getenv("QDRANT_PORT", "6333"))
-QDRANT_COLLECTION = "aletheia_memory"
+from embedder import EMBED_MODEL, document_text, encode_sync  # noqa: E402
+from rag_manager import COLLECTION_NAME as QDRANT_COLLECTION, EMBED_DIM  # noqa: E402
 
 DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
 
@@ -106,29 +107,37 @@ def import_postgres(rows: list[dict]) -> tuple[int, int]:
 
 # ── Qdrant ───────────────────────────────────────────────────────────────────
 
-def import_qdrant(points: list[dict]) -> tuple[int, int]:
+def import_qdrant(points: list[dict], dump_model: str | None = None) -> tuple[int, int]:
     """
-    Importe les points dans Qdrant sans créer de doublons.
+    Importe les points dans la collection du modèle actuel sans créer de doublons.
     Déduplique par UUID — un upsert avec le même ID écrase le point,
     mais on skip complètement si le point existe déjà.
+    Un export d'un autre modèle (ou sans modèle : MiniLM, 384 d) est ré-encodé depuis
+    `payload.content` : deux modèles ne partagent jamais un espace vectoriel.
     Retourne (insérés, ignorés).
     """
     if not points:
         return 0, 0
 
+    reencode = dump_model != EMBED_MODEL or any(len(p.get("vector") or []) != EMBED_DIM for p in points)
+    if reencode:
+        print(f"   Vecteurs de '{dump_model or 'modèle inconnu'}' : ré-encodage avec {EMBED_MODEL}.")
+
     print("📥 Connexion à Qdrant...")
     client = QdrantClient(host=QDRANT_URL, port=QDRANT_PORT)
 
-    # Crée la collection si elle n'existe pas
+    # Crée la collection si elle n'existe pas ; refuse une autre dimension
     collections = [c.name for c in client.get_collections().collections]
     if QDRANT_COLLECTION not in collections:
-        # Détermine la dimension depuis le premier vecteur
-        dim = len(points[0]["vector"])
         client.create_collection(
             collection_name=QDRANT_COLLECTION,
-            vectors_config=VectorParams(size=dim, distance=Distance.COSINE),
+            vectors_config=VectorParams(size=EMBED_DIM, distance=Distance.COSINE),
         )
-        print(f"   Collection '{QDRANT_COLLECTION}' créée ({dim}d).")
+        print(f"   Collection '{QDRANT_COLLECTION}' créée ({EMBED_DIM}d).")
+    else:
+        size = client.get_collection(QDRANT_COLLECTION).config.params.vectors.size
+        if size != EMBED_DIM:
+            raise SystemExit(f"❌ '{QDRANT_COLLECTION}' a {size} d, le modèle {EMBED_DIM} d.")
 
     # Récupère les IDs existants pour déduplication
     existing_ids = set()
@@ -148,19 +157,26 @@ def import_qdrant(points: list[dict]) -> tuple[int, int]:
         offset = next_offset
 
     # Filtre les nouveaux points
-    new_points = []
+    todo = []
     skipped = 0
     for pt in points:
-        if str(pt["id"]) in existing_ids:
+        content = (pt.get("payload") or {}).get("content")
+        if str(pt["id"]) in existing_ids or (reencode and not isinstance(content, str)):
             skipped += 1
             continue
-        new_points.append(
-            PointStruct(
-                id=pt["id"],
-                vector=pt["vector"],
-                payload=pt.get("payload", {}),
-            )
-        )
+        todo.append(pt)
+
+    if reencode:
+        vectors = []
+        for i in range(0, len(todo), 16):
+            vectors += encode_sync([document_text(pt["payload"]["content"]) for pt in todo[i:i + 16]])
+    else:
+        vectors = [pt["vector"] for pt in todo]
+
+    new_points = [
+        PointStruct(id=pt["id"], vector=v, payload={**(pt.get("payload") or {}), "embed_model": EMBED_MODEL})
+        for pt, v in zip(todo, vectors)
+    ]
 
     # Upsert par batch de 100
     inserted = 0
@@ -238,7 +254,7 @@ def main():
         return
 
     pg_ins, pg_skip = import_postgres(pg_rows)
-    qd_ins, qd_skip = import_qdrant(qd_points)
+    qd_ins, qd_skip = import_qdrant(qd_points, data.get("qdrant", {}).get("embed_model"))
 
     print(f"\n✅ Import terminé :")
     print(f"   PostgreSQL : {pg_ins} insérés, {pg_skip} doublons ignorés")

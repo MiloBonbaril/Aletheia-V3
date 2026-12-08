@@ -60,7 +60,8 @@ The services are in `services/<name>`. Their names come from a brain metaphor.
     the `froid` scenario only.
   - `synth/` is an offline generator of synthetic training data for a student model (LFM3-1.7B).
     It does not use NATS. It uses `PromptBuilder` and copies the tool loop, the queue, the
-    history and the RAG (`all-MiniLM-L6-v2`, threshold 0.5) of the production. Gemma 4 12B on vLLM
+    history and the old RAG (`all-MiniLM-L6-v2`, threshold 0.5) of the production: the production
+    now uses EmbeddingGemma 2, see `docs/adr/0008`. Gemma 4 12B on vLLM
     (`127.0.0.1:8000`) plays Aletheia and the regular users of `synth/personas.json`. The teacher
     gets a reflection protocol: a short French reflection before each answer and each tool call.
     The protocol never goes into the samples; the reflection goes into `reasoning_content`. The
@@ -74,8 +75,12 @@ The services are in `services/<name>`. Their names come from a brain metaphor.
   **passive**: it runs automatically for each `hippocampe.context.build` request, in parallel with
   the history read, and goes into the `<recall>` section of the prompt. It runs only when the prompt
   is not empty, thus a voice-only message skips it. `get_from_memory` and `save_to_memory` stay
-  available as active LLM tools. This service has its own `docker-compose.yml` for PostgreSQL and
-  Qdrant. The root file starts NATS only.
+  available as active LLM tools. The encoder is EmbeddingGemma 2 (Q8_0, 768 dimensions), served on
+  the CPU by `llama-server-embed` (port 8082); `embedder.py` adds the task prefixes. The collection
+  is `aletheia_memory_eg2_768`. The start stops when the encoder is absent or when a dimension does
+  not match. `migrate_embeddings.py` encodes the memories again after a change of model. See
+  `docs/adr/0008-embeddinggemma-2-par-llama-server.md`. This service has its own
+  `docker-compose.yml` for PostgreSQL and Qdrant. The root file starts NATS only.
 - **limbic** (`services/limbic`, Python) — the mood and the proactivity. It owns the mood state
   (`limbic.mood.set` in, `limbic.mood.update` out, with a decay to a neutral baseline). It holds a
   boredom gauge that starts a proactive interaction (`limbic.proactive.trigger`) behind a presence
@@ -121,7 +126,8 @@ The services are in `services/<name>`. Their names come from a brain metaphor.
   the `tickets/` folder, and `Issues` reads the GitHub issues through `gh`. Some manifest entries
   come in pairs that must never run together, because they share a device or a port:
   `io_oreilles` / `io_oreilles_discord`, `io_voix` / `io_voix_muet`, `io_yeux` / `io_yeux_lfm`, and the six entries `llama-server`,
-  `llama-server-qwen`, `llama-server-bonsai`, `llama-server-luth`, `llama-server-aletheia`, `llama-server-aletheia-qwen` and `llama-server-aletheia-qwen-dpo` (port 8080). `llama-server-lfm3-vl` (port 8081) runs with
+  `llama-server-qwen`, `llama-server-bonsai`, `llama-server-luth`, `llama-server-aletheia`, `llama-server-aletheia-qwen` and `llama-server-aletheia-qwen-dpo` (port 8080). `llama-server-embed` (port 8082, CPU) serves the
+  embeddings of the hippocampe and runs with all of them. `llama-server-lfm3-vl` (port 8081) runs with
   `llama-server-luth`, `llama-server-aletheia` or `llama-server-aletheia-qwen` and serves `io_yeux_lfm`. `llama-server-aletheia` serves the
   LFM3 1.7B model with the Aletheia LoRA, `llama-server-aletheia-qwen` the Qwen3.5 4B model with the Aletheia LoRA (QAT Q4_K_M), `llama-server-aletheia-qwen-dpo` the same after DPO (candidate): set `TEMPERATURE=0.1` in the `.env` of `lobe_frontal` for them. `tests/test_terminal.py` checks the profiles against these
   groups. The daemon kills every service when it
@@ -227,7 +233,9 @@ the address `nats://localhost:4222` in their source code.
   `FLOOR_MAX_WAIT_SECONDS` (15 s by default: the maximum wait for the free floor).
   Keep `MAX_CONCURRENT_INFERENCE` at 1: llama-server runs with `--parallel 1`, and the value 2 lets
   a `lobe.topic.generate` run during a turn.
-- hippocampe: `POSTGRES_URL`, `QDRANT_URL`, `QDRANT_PORT`, `RAG_SCORE_THRESHOLD`. The
+- hippocampe: `POSTGRES_URL`, `QDRANT_URL`, `QDRANT_PORT`, `RAG_SCORE_THRESHOLD` (0.75),
+  `RAG_ACTIVE_SCORE_THRESHOLD` (0.3), `RAG_COLLECTION`, `EMBED_URL`, `EMBED_DIM`,
+  `EMBED_TIMEOUT_SECONDS`. The
   `export_data.py` and `import_data.py` scripts read `POSTGRES_HOST`, `POSTGRES_PORT`,
   `POSTGRES_USER`, `POSTGRES_PASSWORD` and `POSTGRES_DB` instead of `POSTGRES_URL`.
 - limbic: `MOOD_DECAY_RATE`, `TICK_INTERVAL_SECONDS`, `BOREDOM_INCREMENT_RATE`, `BOREDOM_THRESHOLD`,

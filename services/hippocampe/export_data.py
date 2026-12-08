@@ -32,7 +32,8 @@ POSTGRES_DB = os.getenv("POSTGRES_DB", "hippocampe")
 
 QDRANT_URL = os.getenv("QDRANT_URL", "localhost")
 QDRANT_PORT = int(os.getenv("QDRANT_PORT", "6333"))
-QDRANT_COLLECTION = "aletheia_memory"
+from embedder import EMBED_MODEL  # noqa: E402
+from rag_manager import COLLECTION_NAME as QDRANT_COLLECTION, EMBED_DIM  # noqa: E402
 
 DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
 
@@ -150,6 +151,9 @@ def main():
         },
         "qdrant": {
             "collection": QDRANT_COLLECTION,
+            # Le modèle qui a fait les vecteurs : import_data.py ré-encode si le sien diffère.
+            "embed_model": EMBED_MODEL,
+            "dim": EMBED_DIM,
             "count": len(qdrant_points),
             "points": qdrant_points,
         },

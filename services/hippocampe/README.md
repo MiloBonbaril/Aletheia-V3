@@ -10,14 +10,40 @@ The hippocampe holds the persistent data of the entity. It is written in **Pytho
   (`save_to_memory` and `get_from_memory`) fill it and read it.
 - **Context construction:** for each `hippocampe.context.build` request, the service reads the
   history and does the RAG search **in parallel**. Then it publishes `hippocampe.context.ready`.
-- **Failure behavior:** if one source fails, the service publishes an empty context. The
-  lobe_frontal continues with no history. It does not wait.
+- **Failure behavior:** if one source fails, the service publishes the other source with an empty
+  part (for example the history with no recall). If the publication fails, it publishes an empty
+  context. The lobe_frontal continues. It does not wait. The `hippocampe.rag.query` and
+  `hippocampe.rag.add` handlers always reply, also on an error.
 
 The RAG search starts only if the prompt is not empty. A voice message that carries audio only has
 an empty prompt. Thus it does not pay the cost of an embedding search.
 
-The service uses `sentence-transformers` for the embeddings. The collection name is
-`aletheia_memory`.
+### Embeddings
+
+The encoder is **EmbeddingGemma 2** (`embeddinggemma-2-Q8_0.gguf`, 768 dimensions). A separate
+`llama-server --embedding` serves it on the CPU, on port 8082: the `llama-server-embed` entry of
+`services/terminal/services.toml`. `embedder.py` is the client. It adds the task prefixes of the
+model: `task: search result | query: ` before a query, `title: none | text: ` before a memory. See
+`docs/adr/0008-embeddinggemma-2-par-llama-server.md`.
+
+The collection name is `aletheia_memory_eg2_768`: it holds the model and the dimension, because
+two models never share one vector space. Each point keeps `content` and `embed_model` in its
+payload. The old MiniLM collection, `aletheia_memory` (384 dimensions), stays untouched for a
+rollback.
+
+At the start, the service waits for the encoder (15 tries, 2 s apart). It stops with an error when
+the encoder does not answer, or when the collection does not have the dimension of the encoder.
+
+To copy the memories of an other collection or of an export into the current collection, encode
+them again:
+
+```bash
+python migrate_embeddings.py                              # from aletheia_memory
+python migrate_embeddings.py --from-dump data/export.json # from an export
+```
+
+The script keeps the point IDs and skips the points that are already present. Run it again after
+each change of model or of prefix.
 
 ## ⚙️ Configuration and start
 
@@ -47,10 +73,22 @@ The NATS address is `nats://localhost:4222` in the source code. The service does
 | `POSTGRES_URL` | `postgresql+asyncpg://aletheia:aletheia_password@localhost:5432/hippocampe` | The full database URL. |
 | `QDRANT_URL` | `localhost` | The Qdrant host. |
 | `QDRANT_PORT` | `6333` | The Qdrant port. |
-| `RAG_SCORE_THRESHOLD` | `0.5` | The minimum similarity score for a passive recall. |
+| `RAG_SCORE_THRESHOLD` | `0.75` | The minimum similarity score for a passive recall (`<recall>`). |
+| `RAG_ACTIVE_SCORE_THRESHOLD` | `0.3` | The minimum similarity score for `get_from_memory`. |
+| `RAG_COLLECTION` | `aletheia_memory_eg2_768` | The Qdrant collection. |
+| `EMBED_URL` | `http://127.0.0.1:8082` | The `llama-server` of the encoder. |
+| `EMBED_DIM` | `768` | The dimension of the vectors. The start fails on a different value. |
+| `EMBED_TIMEOUT_SECONDS` | `2.0` | The timeout of one encoder request. |
+
+The thresholds come from a measurement on the migrated collection (2026-12-08). With
+EmbeddingGemma 2, a query with no relation to a memory gets a score of 0.63 to 0.73, and a
+paraphrase of the correct memory gets 0.75 to 0.87. Thus a threshold below 0.73 gives the top 3
+memories for almost each query. Measure again when the memory grows.
 
 The `export_data.py` and `import_data.py` scripts use `POSTGRES_HOST`, `POSTGRES_PORT`,
-`POSTGRES_USER`, `POSTGRES_PASSWORD` and `POSTGRES_DB`.
+`POSTGRES_USER`, `POSTGRES_PASSWORD` and `POSTGRES_DB`. An export writes `embed_model` and `dim`.
+`import_data.py` encodes the memories again when the export comes from an other model (an export
+with no `embed_model` comes from MiniLM).
 
 ## 🗄️ PostgreSQL schema and migrations
 
@@ -86,7 +124,9 @@ limit.
 pytest tests/
 ```
 
-The tests cover the removal of the audio blobs from the history.
+The tests cover the removal of the audio blobs from the history, and `rag_manager.py` with a fake
+encoder and a fake Qdrant client: the thresholds, the prefixes, the dimension checks at the start,
+and the encoder and Qdrant failures. They need no server.
 
 ## 🔌 NATS interface
 

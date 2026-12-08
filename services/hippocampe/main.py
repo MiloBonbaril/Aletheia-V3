@@ -4,7 +4,7 @@ import nats
 import os
 import time
 from database import init_db, add_message, get_recent_history
-from rag_manager import rag_manager
+from rag_manager import rag_manager, RAG_ACTIVE_SCORE_THRESHOLD
 
 # Init db with retry for docker startup
 async def try_init_db():
@@ -21,7 +21,9 @@ async def try_init_db():
 
 async def main():
     await try_init_db()
-    await rag_manager.ensure_collection()
+    # Lève une exception (arrêt du service) si l'encodeur manque ou si une dimension ne
+    # concorde pas : un démarrage silencieux vidait le <recall> sans trace (audit F1).
+    await rag_manager.start()
 
     print("🧠 Hippocampe en attente de connexion à NATS...")
     try:
@@ -108,22 +110,30 @@ async def main():
     # ── RAG : requête active (conservé pour get_from_memory du LLM) ──
 
     async def rag_query_handler(msg):
-        data = json.loads(msg.data.decode())
-        prompt = data.get("prompt")
-        print(f"[Hippocampe] Requête RAG active reçue: {prompt}")
-        result = await rag_manager.query_memory_async(prompt, limit = 3, threshold = 0.1)
+        # Répond toujours : sans réponse, le lobe_frontal attend son timeout de 5 s en plein tour.
+        result = ""
+        try:
+            prompt = json.loads(msg.data.decode()).get("prompt")
+            print(f"[Hippocampe] Requête RAG active reçue: {prompt}")
+            result = await rag_manager.query_memory_async(prompt, threshold=RAG_ACTIVE_SCORE_THRESHOLD)
+        except Exception as e:
+            print(f"[Hippocampe] ⚠️ Requête RAG active en erreur: {e}")
         response = {"result": result if result else "No relevant recent memories found."}
-        await nc.publish(msg.reply, json.dumps(response).encode())
+        if msg.reply:
+            await nc.publish(msg.reply, json.dumps(response).encode())
 
     # ── RAG : écriture (conservé pour save_to_memory du LLM) ──
 
     async def rag_add_handler(msg):
-        data = json.loads(msg.data.decode())
-        content = data.get("content")
-        print(f"[Hippocampe] Ajout RAG: {content}")
-        result = await rag_manager.add_memory_async(content)
-        response = {"result": result}
-        await nc.publish(msg.reply, json.dumps(response).encode())
+        try:
+            content = json.loads(msg.data.decode()).get("content")
+            print(f"[Hippocampe] Ajout RAG: {content}")
+            result = await rag_manager.add_memory_async(content)
+        except Exception as e:
+            print(f"[Hippocampe] ⚠️ Ajout RAG en erreur: {e}")
+            result = f"Error saving memory: {e}"
+        if msg.reply:
+            await nc.publish(msg.reply, json.dumps({"result": result}).encode())
 
     # ── Souscriptions NATS ──
 

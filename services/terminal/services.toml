@@ -283,13 +283,37 @@ log_file = "lobe_frontal.log"
 depends_on = ["nats", "llama-server", "hippocampe"]
 note = "Textual TUI. The console reads the log file, not the screen."
 
+# The encoder of the RAG memory. On the CPU (-ngl 0): no VRAM, and no float16 path,
+# which gives NaN with this model. See docs/adr/0008-embeddinggemma-2-par-llama-server.md.
+[[service]]
+name = "llama-server-embed"
+group = "Cognition"
+kind = "process"
+cwd = "."
+depends_on = []
+ready_tcp = "127.0.0.1:8082"
+note = "EmbeddingGemma 2 Q8_0 on the CPU, port 8082: the embeddings of the hippocampe only."
+cmd = [
+  "/home/milo/.local/bin/llama-server",
+  "-m", "/mnt/forge/ai/models/EmbeddingGemma-2/embeddinggemma-2-Q8_0.gguf",
+  "--embedding",
+  "--pooling", "mean",
+  "-ngl", "0",
+  "-c", "2048",
+  "-b", "2048",
+  "-ub", "2048",
+  "--threads", "8",
+  "--host", "127.0.0.1",
+  "--port", "8082",
+]
+
 [[service]]
 name = "hippocampe"
 group = "Cognition"
 kind = "process"
 cwd = "services/hippocampe"
 cmd = ["{python}", "main.py"]
-depends_on = ["nats", "datastores"]
+depends_on = ["nats", "datastores", "llama-server-embed"]
 
 [[service]]
 name = "limbic"
@@ -407,13 +431,13 @@ depends_on = ["nats"]
 # Profiles: named subsets. The daemon starts them in the order of this file.
 
 [profile.complet]
-services = ["nats", "datastores", "llama-server", "cortex", "hippocampe", "limbic", "lobe_frontal", "io_oreilles", "io_voix", "io_visage"]
+services = ["nats", "datastores", "llama-server", "cortex", "llama-server-embed", "hippocampe", "limbic", "lobe_frontal", "io_oreilles", "io_voix", "io_visage"]
 
 [profile."sans-vocal"]
-services = ["nats", "datastores", "llama-server", "cortex", "hippocampe", "limbic", "lobe_frontal"]
+services = ["nats", "datastores", "llama-server", "cortex", "llama-server-embed", "hippocampe", "limbic", "lobe_frontal"]
 
 [profile.discord]
-services = ["nats", "datastores", "llama-server", "cortex", "hippocampe", "limbic", "lobe_frontal", "io_discord", "io_oreilles_discord", "io_voix_muet", "io_visage"]
+services = ["nats", "datastores", "llama-server", "cortex", "llama-server-embed", "hippocampe", "limbic", "lobe_frontal", "io_discord", "io_oreilles_discord", "io_voix_muet", "io_visage"]
 
 [profile.infra]
 services = ["nats", "datastores", "llama-server"]
