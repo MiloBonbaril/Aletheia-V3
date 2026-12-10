@@ -39,7 +39,8 @@ The server does not animate the avatar. The browser does. **Add a browser source
 `http://127.0.0.1:7430/obs?view=bust`. With no browser source, nothing moves. The browser source
 connects again by itself when the service starts again.
 
-- Preview and control panel: `http://127.0.0.1:7430/`
+- Preview and control panel: the `Avatar` tab of the terminal console (`http://127.0.0.1:7420`),
+  or `http://127.0.0.1:7430/` directly. See `docs/adr/0009-le-terminal-montre-l-avatar-dans-un-cadre.md`.
 - State: `GET http://127.0.0.1:7430/api/health` gives the number of renderers and the state of NATS.
 - Manual control (HTTP and WebSocket): `2D_Aletheia/docs/api.md`.
 

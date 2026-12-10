@@ -86,6 +86,9 @@ class Entry:
     env: dict[str, str] = field(default_factory=dict)
     depends_on: list[str] = field(default_factory=list)
     note: str | None = None
+    # The URL of the web page of the service, on the loopback interface. The
+    # console puts it in a frame: the Avatar tab shows the page of io_visage.
+    ui: str | None = None
 
 
 @dataclass
@@ -136,9 +139,15 @@ class Manifest:
                 env={k: str(v) for k, v in s.get("env", {}).items()},
                 depends_on=s.get("depends_on", []),
                 note=s.get("note"),
+                ui=s.get("ui"),
             )
             for s in raw.get("service", [])
         ]
+        for e in entries:
+            # The console puts this page in a frame. A page from the network must
+            # never get a frame in a console that runs arbitrary commands.
+            if e.ui and not e.ui.startswith(("http://127.0.0.1:", "http://localhost:")):
+                raise ValueError(f"{e.name}: ui must be an http:// URL on the loopback interface")
         names = [e.name for e in entries]
         if len(names) != len(set(names)):
             raise ValueError("the manifest has two services with the same name")

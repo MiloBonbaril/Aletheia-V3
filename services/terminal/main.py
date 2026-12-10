@@ -33,6 +33,9 @@ from tickets import Board, Conflict
 VERSION = "0.1.0"
 HOST, PORT = "127.0.0.1", 7420
 SAMPLE_INTERVAL = 2.0
+# The service that the Avatar tab shows (docs/adr/0009).
+AVATAR = "io_visage"
+AVATAR_DOWN = {"up": False, "renderers": 0, "nats": None}
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
@@ -51,6 +54,7 @@ class Daemon:
         self.board = Board(ROOT / "tickets")
         self.issues = Issues(ROOT)
         self.started_at = time.time()
+        self.avatar = dict(AVATAR_DOWN)
 
     # ---------- broadcast ----------
 
@@ -94,6 +98,7 @@ class Daemon:
                     "exit_code": service.exit_code,
                     "depends_on": entry.depends_on,
                     "note": entry.note,
+                    "ui": entry.ui,
                     "can_rebuild": bool(entry.rebuild),
                     "stale": service.is_stale(),
                     "history": list(service.history),
@@ -105,16 +110,40 @@ class Daemon:
             "host": self.sampler.host,
             "bus": self.bus.state,
             "chat": {"connected": self.chat.connected},
+            "avatar": {"service": AVATAR, **self.avatar},
             "profiles": self.manifest.profiles,
             "services": services,
         }
 
     # ---------- loops ----------
 
+    async def sample_avatar(self) -> None:
+        """Read /api/health of io_visage: the number of renderers and the NATS state.
+
+        The console cannot read it itself: the console and the avatar server have
+        different origins, and the avatar server sends no CORS header.
+        """
+        try:
+            service = self.supervisor.get(AVATAR)
+        except KeyError:
+            return
+        if service.status != "running" or not service.entry.ui or not self.session:
+            self.avatar = dict(AVATAR_DOWN)
+            return
+        try:
+            url = service.entry.ui.rstrip("/") + "/api/health"
+            async with self.session.get(url, timeout=aiohttp.ClientTimeout(total=1)) as resp:
+                health = await resp.json(content_type=None)
+            self.avatar = {"up": True, "renderers": int(health.get("renderers", 0)),
+                           "nats": health.get("nats")}
+        except Exception:
+            self.avatar = dict(AVATAR_DOWN)
+
     async def sample_loop(self) -> None:
         while True:
             try:
                 await self.sampler.tick()
+                await self.sample_avatar()
                 self._broadcast(self.snapshot())
                 # The tickets do not move at the rhythm of the services: they go
                 # out on their own event, and only when the folder changed.

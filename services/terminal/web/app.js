@@ -374,6 +374,90 @@ function ChatTab({ messages, connected }) {
     </div>`;
 }
 
+// ---------- avatar tab ----------
+
+// L'onglet montre la page du moteur d'animation (io_visage, dépôt ../2D_Aletheia)
+// dans un cadre: le moteur reste servi par son propre serveur (docs/adr/0009).
+// Le cadre est une page de rendu de plus: elle anime l'avatar et répond aux
+// commandes comme la source OBS.
+// Les états du pont NATS que /api/health du serveur de l'avatar donne.
+const NATS_FR = { connected: "connecté", connecting: "connexion…", reconnecting: "reconnexion…", off: "coupé" };
+const NATS_DOT = { connected: "running", connecting: "starting", reconnecting: "starting", off: "stopped" };
+
+function AvatarTab({ s, avatar }) {
+  const [copied, setCopied] = useState(false);
+  if (!s) {
+    return html`<div class="body"><main class="main"><p class="empty">
+      ${avatar.service} n'est pas dans services.toml.</p></main></div>`;
+  }
+  const busy = ["starting", "stopping", "building"].includes(s.status);
+  const up = s.status === "running";
+  const ui = s.ui || "";
+  const obs = ui ? `${ui.replace(/\/$/, "")}/obs?view=bust` : "";
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(obs);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1500);
+    } catch { /* un contexte non sûr peut refuser le presse-papiers */ }
+  };
+
+  // Le moteur répond: on montre le cadre. Le service tourne mais le serveur ne
+  // répond pas encore: on attend, sans charger une page vide.
+  let stage;
+  if (up && avatar.up) {
+    stage = html`<iframe class="avatar-frame" key=${s.pid} src=${ui}
+                         title="moteur d'animation d'Aletheia"
+                         allow="autoplay; clipboard-write"></iframe>`;
+  } else if (up || s.status === "starting") {
+    stage = html`<p class="empty">démarrage du serveur de l'avatar…</p>`;
+  } else {
+    stage = html`
+      <div class="avatar-off">
+        <p class="empty">
+          ${s.status === "crashed"
+            ? `${s.name} s'est arrêté (code ${s.exit_code}). Ses dernières lignes sont dans l'onglet Services.`
+            : `${s.name} est arrêté. Démarre-le pour voir l'avatar.`}
+        </p>
+        <button class="primary" disabled=${busy}
+                onClick=${() => post(`/api/services/${s.name}/start`)}>▶ Démarrer ${s.name}</button>
+      </div>`;
+  }
+
+  return html`
+    <div class="body">
+      <main class="main avatar">
+        <header>
+          <div>
+            <h1>Avatar</h1>
+            <p>moteur 2D de <code>../2D_Aletheia</code>, service <code>${s.name}</code></p>
+          </div>
+          <span class="spacer"></span>
+          <span class="badge-daemon" title="état du service">
+            <span class=${`dot ${s.status}`}></span>${STATE_FR[s.status] || s.status}
+          </span>
+          ${up && html`
+            <span class="badge-daemon" title="pont NATS du serveur de l'avatar">
+              <span class=${`dot ${NATS_DOT[avatar.nats] || "crashed"}`}></span>
+              NATS ${NATS_FR[avatar.nats] || "injoignable"}
+            </span>
+            <span class="badge-daemon" title="pages qui dessinent l'avatar: ce cadre, la source OBS, l'aperçu">
+              ${avatar.renderers} rendu${avatar.renderers > 1 ? "s" : ""}
+            </span>`}
+          <div class="toolbar">
+            ${up
+              ? html`<button onClick=${() => post(`/api/services/${s.name}/stop`)} disabled=${busy}>■ Arrêter</button>`
+              : html`<button onClick=${() => post(`/api/services/${s.name}/start`)} disabled=${busy}>▶ Démarrer</button>`}
+            <button onClick=${() => post(`/api/services/${s.name}/restart`)} disabled=${busy}>Redémarrer</button>
+            ${ui && html`<a class="btn" href=${ui} target="_blank" rel="noopener">Ouvrir à part</a>`}
+            ${obs && html`<button onClick=${copy} title=${obs}>${copied ? "copié" : "URL OBS"}</button>`}
+          </div>
+        </header>
+        <div class="stage">${stage}</div>
+      </main>
+    </div>`;
+}
+
 // ---------- config tab ----------
 
 function ConfigTab() {
@@ -976,6 +1060,8 @@ function App() {
                   onClick=${() => setTab("services")}>Services</button>
           <button class=${`tab ${tab === "chat" ? "active" : ""}`}
                   onClick=${() => setTab("chat")}>Chat</button>
+          <button class=${`tab ${tab === "avatar" ? "active" : ""}`}
+                  onClick=${() => setTab("avatar")}>Avatar</button>
           <button class=${`tab ${tab === "kanban" ? "active" : ""}`}
                   onClick=${() => setTab("kanban")}>Kanban</button>
           <button class=${`tab ${tab === "config" ? "active" : ""}`}
@@ -991,6 +1077,8 @@ function App() {
       ${tab === "config" ? html`<${ConfigTab} />`
         : tab === "kanban" ? html`<${KanbanTab} tickets=${tickets} setTickets=${setTickets} />`
         : tab === "chat" ? html`<${ChatTab} messages=${chat} connected=${(snap.chat || {}).connected} />`
+        : tab === "avatar" ? html`<${AvatarTab} avatar=${snap.avatar}
+                                    s=${all.find((x) => x.name === snap.avatar.service)} />`
         : html`
       <div class="body">
         <${Sidebar} services=${all} profiles=${snap.profiles} host=${snap.host}

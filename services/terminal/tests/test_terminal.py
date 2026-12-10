@@ -95,6 +95,35 @@ def test_manifest_rejects_a_duplicate_name(tmp_path):
         Manifest.load(bad, ROOT)
 
 
+def test_the_avatar_tab_finds_the_page_of_io_visage():
+    # docs/adr/0009: the Avatar tab puts the page of io_visage in a frame.
+    import main
+
+    manifest = Manifest.load(HERE.parent / "services.toml", ROOT)
+    visage = next(e for e in manifest.entries if e.name == main.AVATAR)
+    port = visage.ready_tcp.rsplit(":", 1)[1]
+    assert visage.ui == f"http://127.0.0.1:{port}/"
+    assert all(e.ui is None for e in manifest.entries if e.name != main.AVATAR)
+
+
+@pytest.mark.parametrize("url", ["https://example.com/", "http://192.168.1.5:7430/", "file:///etc/passwd"])
+def test_manifest_rejects_a_ui_outside_the_loopback_interface(tmp_path, url):
+    bad = tmp_path / "ui.toml"
+    bad.write_text(f'[[service]]\nname = "a"\ncwd = "."\nui = "{url}"\n')
+    with pytest.raises(ValueError, match="loopback"):
+        Manifest.load(bad, ROOT)
+
+
+def test_the_snapshot_gives_the_avatar_state():
+    import main
+
+    d = main.Daemon()
+    snap = d.snapshot()
+    assert snap["avatar"] == {"service": "io_visage", "up": False, "renderers": 0, "nats": None}
+    visage = next(s for s in snap["services"] if s["name"] == "io_visage")
+    assert visage["ui"] == "http://127.0.0.1:7430/"
+
+
 def test_manifest_rejects_a_profile_with_an_unknown_service(tmp_path):
     bad = tmp_path / "ghost.toml"
     bad.write_text(

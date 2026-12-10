@@ -12,11 +12,12 @@ The service has two parts:
 
 - The **daemon** (`main.py`) owns the processes. It starts each service in its own process group,
   it reads the output, and it samples the resources. It serves an HTTP API on `127.0.0.1:7420`.
-- The **console** (`web/`) is the web interface that the daemon serves. It shows four tabs,
-  `Services`, `Chat`, `Kanban` and `Config`.
+- The **console** (`web/`) is the web interface that the daemon serves. It shows five tabs,
+  `Services`, `Chat`, `Avatar`, `Kanban` and `Config`.
 
-Read `docs/adr/0003-terminal-superviseur-de-processus-local.md` for the reasons of the design, and
-`docs/adr/0004-le-terminal-publie-et-ecoute-un-seul-sujet.md` for the bus access of the chat tab.
+Read `docs/adr/0003-terminal-superviseur-de-processus-local.md` for the reasons of the design,
+`docs/adr/0004-le-terminal-publie-et-ecoute-un-seul-sujet.md` for the bus access of the chat tab, and
+`docs/adr/0009-le-terminal-montre-l-avatar-dans-un-cadre.md` for the avatar tab.
 
 ## 🚀 Start
 
@@ -62,6 +63,7 @@ order.
 | `env`        | A `[service.env]` table of variables for the process.                        |
 | `depends_on` | Documentation only. The daemon does not apply it.                            |
 | `note`       | A remark that the console shows on the card.                                 |
+| `ui`         | The URL of the web page of the service, on the loopback interface only.      |
 
 A `[[config_file]]` block declares a text file that the `Config` tab edits.
 
@@ -113,6 +115,27 @@ The messages stay in memory, in a buffer of 200. The buffer disappears with the 
 log buffers, and nothing goes to the disk.
 
 `io_text` stays in the manifest. It works when the console does not run.
+
+## 👤 The Avatar tab
+
+The tab shows the animation engine of Aletheia: the page of `io_visage`, served by the avatar
+server of the sibling repository `../2D_Aletheia`, in a frame. The page has its own control panel:
+moods, gestures, lip sync, parameters and framing. The console adds the controls of the supervisor
+around it.
+
+- `Démarrer`, `Arrêter` and `Redémarrer` act on the service `io_visage`.
+- A badge shows the state of the NATS bridge of the avatar server, and one badge shows the number
+  of renderers. The frame is a renderer, as the OBS browser source is. With the tab open and OBS
+  connected, the count is 2.
+- `Ouvrir à part` opens the page in a new browser tab. `URL OBS` copies the URL of the browser
+  source.
+
+The console mounts the frame only while the tab is open. The daemon reads `/api/health` of the
+avatar server at each sample, because the browser cannot read it from another origin. The `ui`
+field of `io_visage` in `services.toml` gives the URL.
+
+A remote access through an SSH tunnel needs the port 7430 in addition to the port 7420, because the
+browser loads the frame directly from the avatar server.
 
 ## 🗂️ The Kanban tab
 

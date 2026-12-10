@@ -19,6 +19,8 @@
 #               environment of the process, above the environment of the daemon.
 #   depends_on  documentation only. The daemon does not apply it.
 #   note        a free remark that the console shows on the card
+#   ui          an optional URL of the web page of the service, on the loopback
+#               interface. The Avatar tab of the console shows the page of io_visage.
 
 [[service]]
 name = "nats"
@@ -387,8 +389,9 @@ kind = "process"
 cwd = "../2D_Aletheia"
 cmd = ["{python}", "server/avatar_server.py", "--nats", "nats://localhost:4222"]
 ready_tcp = "127.0.0.1:7430"
+ui = "http://127.0.0.1:7430/"
 depends_on = ["nats"]
-note = "2D avatar, code in ../2D_Aletheia. Preview: http://127.0.0.1:7430/ — OBS browser source: /obs?view=bust"
+note = "2D avatar, code in ../2D_Aletheia. The Avatar tab shows it. OBS browser source: http://127.0.0.1:7430/obs?view=bust"
 
 [[service]]
 name = "io_yeux"
