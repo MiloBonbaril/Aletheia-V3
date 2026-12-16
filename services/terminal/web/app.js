@@ -351,7 +351,7 @@ function ChatTab({ messages, connected }) {
             ? html`<p class="empty">aucun message. Le tampon vit en mémoire et part avec le daemon.</p>`
             : messages.map((m) => html`
                 <div class=${`msg ${m.role}`} key=${m.id}>
-                  <span class="who">${m.role === "moi" ? "moi" : "aletheia"}</span>
+                  <span class="who">${m.role === "moi" ? "moi" : m.channel === "voice" ? "aletheia · vocal" : "aletheia"}</span>
                   <div class="txt">
                     ${m.text || (m.done ? html`<i class="silence">silence</i>` : "")}
                     ${!m.done && html`<span class="caret"></span>`}

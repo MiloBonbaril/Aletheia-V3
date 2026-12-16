@@ -72,7 +72,7 @@ flowchart TB
 
     subgraph Sensory_Ingress ["📥 SENSORY INGRESS (Inputs)"]
         direction LR
-        oreilles["🎙️ io_oreilles (Ears / STT)<br/><i>Rust / Silero VAD / Whisper</i>"]:::ingress
+        oreilles["🎙️ io_oreilles (Ears / STT)<br/><i>Rust / Silero VAD / Nemotron 3.5 ASR</i>"]:::ingress
         discord["💬 io_discord (Discord)<br/><i>Python / discord.py</i>"]:::ingress
         text_io["⌨️ io_text (Text I/O)<br/><i>Python / CLI</i>"]:::ingress
         yeux["👁️ io_yeux (Eyes / Screen)<br/><i>Python / KWin + VLM</i>"]:::ingress

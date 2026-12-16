@@ -1,0 +1,14 @@
+# Mots que le STT doit reconnaître : un terme par ligne. Un terme peut avoir plusieurs mots.
+# `#` ouvre un commentaire. io_oreilles relit ce fichier quand il change : pas de redémarrage.
+#
+# Après `=`, des variantes séparées par des virgules : ce que le modèle écrit à la place du
+# terme. Le texte transcrit les remplace par le terme. Lisez les lignes `Transcribed` du log
+# pour les trouver. Exemple :
+#   DaerDestructor = Ader et Teftora, Daer Tortura
+#
+# Un terme de 6 lettres ou plus se corrige aussi seul quand le texte lui ressemble assez
+# (« Alethea » donne « Aletheia »). Un terme plus court se corrige par ses variantes seules.
+Aletheia
+Milo = Milot
+Beyou
+DaerDestructor

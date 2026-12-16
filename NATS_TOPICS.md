@@ -15,6 +15,23 @@ If you change a payload or add a topic:
 **Hippocampe** builds the context → `hippocampe.context.ready` → **Lobe Frontal** →
 `lobe.fragment_stream` → **Cortex / io_voix / io_discord**
 
+### 🧭 Channels
+
+Each interaction has a **channel**. The channel tells where the message came from, and thus where
+the answer goes:
+
+| Channel | Ingress | The answer goes to |
+|---|---|---|
+| `text` | `io.user.msg.text` | the text modules only: the text cog of `io_discord` |
+| `voice` | `io.user.speak`, `io.user.speak.raw`, `limbic.proactive.trigger` | the voice modules only: `io_voix`, then the voice cog of `io_discord` and `io_visage` |
+| `broadcast` | on request only | all the modules |
+
+The cortex sets `channel` on `cortex.prompt`. The lobe_frontal copies the destination on each
+fragment of `lobe.fragment_stream`. With `BROADCAST_OUTPUT=true` in its `.env`, the lobe_frontal
+sends each answer to all the modules. A fragment with no `channel` (a publisher that is not up to
+date) goes to all the modules. The chat tab of `terminal` shows all the answers, and it marks the
+answers of the `voice` channel. See `docs/adr/0010-les-reponses-repartent-par-leur-canal.md`.
+
 ---
 
 ## 📋 Topic details
@@ -34,6 +51,9 @@ A user sends a text message. The publishers are `io_text`, `io_discord` and the 
   }
   ```
 - `images` is optional. `io_discord` adds a maximum of 5 image attachments.
+- `channel` is optional: `text` (the default), `voice` or `broadcast`. The cortex replaces an
+  unknown value with `text`. Use `broadcast` to hear the answer to a text message, for example to
+  measure the full path with the benchmark.
 
 #### `io.user.speak`
 
@@ -44,7 +64,7 @@ transcript when the name is present.
 - **Payload (JSON):**
   ```json
   {
-    "text": "Text that Whisper transcribed",
+    "text": "Text that the STT model transcribed",
     "speaker": "Milo (optional, only in --discord mode)"
   }
   ```
@@ -85,7 +105,7 @@ that speak: the floor is free when the set is empty.
   cough or a short noise sends no event.
 - `speaking: false` comes when the segment ends, **after** the `io.user.speak` of that segment (or
   `io.user.speak.raw`), on the same NATS connection. A confirmed segment always gets its end, also
-  when Whisper returns no text, and also when the speaker left the channel.
+  when the STT model returns no text, and also when the speaker left the channel.
 - A long segment that `io_oreilles` cuts at 25 s sends no new event. The speaker keeps the floor.
 - `speaker_id` is the Discord user ID. It identifies the speaker: the lobe_frontal uses it as the
   key, thus a change of display name in the middle of a sentence does not keep the floor busy.
@@ -150,9 +170,17 @@ The inference order. The cortex sends it to the lobe_frontal.
     "images": [],
     "audio": "base64... (optional)",
     "correlation_id": "uuid-v4",
-    "source": "proactive (optional, absent for a user message)"
+    "source": "proactive (optional, absent for a user message)",
+    "channel": "text | voice | broadcast",
+    "origin": "text | voice"
   }
   ```
+- `channel` is the channel of the message (see "Channels"): the answer goes there.
+- `origin` is the ingress channel: `text` for `io.user.msg.text`, `voice` for the other ingress
+  topics. It stays `text` or `voice` when `channel` is `broadcast`. The lobe_frontal puts its tag
+  after the time stamp of the user message, `[écrit]` for `text` and `[vocal]` for `voice`, and it
+  writes the tag to the history. The `<channels>` section of the system prompt explains the tags to the LLM
+  (see `PROMPTING.md`).
 - For raw audio, `prompt` contains `"<name> said (voice):"`, or an empty string if the speaker is
   unknown. The hippocampe uses this empty prompt to skip the RAG search.
 - **The queue of the lobe_frontal ("the last message wins").** The lobe_frontal answers one message
@@ -166,8 +194,9 @@ The inference order. The cortex sends it to the lobe_frontal.
     that waited is dropped, because a turn ran during the wait.
   - It builds the context of the answered message again (see `hippocampe.context.build`), because
     the context from its arrival time does not hold the last answer and the skipped messages.
-  The voice is active when an `io.voice.speak.start` or `.end` came in the last 10 minutes (the
-  same rule as `io_yeux`). With an active voice, the queue waits for the end of the speech, also
+  An answer of the `text` channel does not go through the voice: the queue opens after its last
+  fragment. For the other channels, the voice is active when an `io.voice.speak.start` or `.end`
+  came in the last 10 minutes (the same rule as `io_yeux`). With an active voice, the queue waits for the end of the speech, also
   when the first `io.voice.speak.start` comes late. Two guards release the queue: 1 s after the
   last fragment if the voice is not active and no `io.voice.speak.start` came, and 60 s after it
   in all cases.
@@ -222,9 +251,12 @@ The stream of text fragments from the lobe_frontal. The fragments make real-time
     "sequence": 1,
     "text": "Hello ",
     "is_last": false,
-    "correlation_id": "uuid-v4"
+    "correlation_id": "uuid-v4",
+    "channel": "text | voice | broadcast"
   }
   ```
+- `channel` is the destination of the answer (see "Channels"). `io_voix` ignores a `text` fragment.
+  The text cog of `io_discord` ignores a `voice` fragment.
 - `correlation_id` is the one of the `cortex.prompt` that the fragment answers. `io_voix` copies it
   to `io.voice.speak.*`. The benchmark uses it to separate two requests that overlap.
 - The fragment with `sequence` 0 gives the time to first token.
@@ -324,9 +356,12 @@ if the cortex is not available and the echo does not come back.
   ```json
   {
     "prompt": "Subject or conversation opener",
-    "source": "proactive"
+    "source": "proactive",
+    "channel": "voice (optional)"
   }
   ```
+- `channel` is optional. The default is `voice`, because the presence gate needs an occupied voice
+  channel.
 
 #### `cortex.interaction.started`
 
@@ -416,7 +451,8 @@ in progress. The suspension stops at the first of these events:
 
 - `io.voice.speak.end` with `is_last: true`, if `io_voix` is active (an `io.voice.speak.start` or
   `.end` in the last 10 minutes);
-- `lobe.fragment_stream` with `is_last: true`, if `io_voix` is not active;
+- `lobe.fragment_stream` with `is_last: true`, if `io_voix` is not active or if the fragment is
+  of the `text` channel;
 - 30 s after the start of the suspension.
 
 - **Payload (JSON):**

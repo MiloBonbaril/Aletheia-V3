@@ -99,3 +99,10 @@ timeout of 15 s with a partial report.
 ```
 
 The tests cover the matching of an event to its flow (`match_transaction`).
+
+## Channels
+
+A text message gets a text answer only: no voice (`NATS_TOPICS.md`, "Channels"). The voice steps of
+`graphs/E2E.json` then never occur. To measure the full path from a text message, set
+`BROADCAST_OUTPUT=true` in the `.env` of the lobe_frontal, or publish the message with
+`"channel": "broadcast"`. A voice message (`io.user.speak`) always gets a voice answer.

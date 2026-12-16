@@ -19,6 +19,10 @@ struct PromptPayload {
     correlation_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     source: Option<String>,
+    channel: String,
+    /// Le canal d'entrée (`text` ou `voice`), même quand `channel` vaut `broadcast` : le
+    /// lobe_frontal en tire l'étiquette [écrit] ou [vocal] du prompt.
+    origin: &'static str,
 }
 
 #[derive(Serialize)]
@@ -47,6 +51,8 @@ struct UserMsgPayload {
     text: String,
     #[serde(default)]
     images: Vec<String>,
+    #[serde(default)]
+    channel: Option<String>,
 }
 
 #[derive(Deserialize, Debug)]
@@ -54,6 +60,21 @@ struct ProactiveTriggerPayload {
     prompt: String,
     #[serde(default)]
     source: Option<String>,
+    #[serde(default)]
+    channel: Option<String>,
+}
+
+/// Les canaux d'une interaction (NATS_TOPICS.md, `cortex.prompt`). Le canal dit par où le
+/// message est arrivé, donc par où la réponse repart : `text` vers les modules texte, `voice`
+/// vers les modules voix, `broadcast` vers tous.
+const CHANNELS: [&str; 3] = ["text", "voice", "broadcast"];
+
+/// Le canal demandé par le publieur s'il est connu, sinon le canal par défaut du sujet.
+fn channel_or(requested: &Option<String>, default: &str) -> String {
+    match requested.as_deref() {
+        Some(c) if CHANNELS.contains(&c) => c.to_string(),
+        _ => default.to_string(),
+    }
 }
 
 /// Étiquette de traçabilité pour `cortex.interaction.started` : "proactive" si le
@@ -115,6 +136,17 @@ mod tests {
     }
 
     #[test]
+    fn channel_keeps_a_known_value() {
+        assert_eq!(channel_or(&Some("broadcast".to_string()), "text"), "broadcast");
+    }
+
+    #[test]
+    fn channel_falls_back_on_absent_or_unknown_value() {
+        assert_eq!(channel_or(&None, "voice"), "voice");
+        assert_eq!(channel_or(&Some("smoke".to_string()), "text"), "text");
+    }
+
+    #[test]
     fn transcript_prompt_text_bare_without_speaker() {
         assert_eq!(transcript_prompt_text(&None, "salut ça va"), "salut ça va");
     }
@@ -132,7 +164,7 @@ pub struct EventEnvelope {
 
 #[derive(Debug, Clone)]
 pub enum EventPayload {
-    PromptInbound { text: String, images: Vec<String>, audio: Option<String>, source: Option<String> },
+    PromptInbound { text: String, images: Vec<String>, audio: Option<String>, source: Option<String>, channel: String, origin: &'static str },
     LobeFragment { sequence: usize, text: String, is_last: bool },
     FatalSystemError(String),
 }
@@ -202,8 +234,8 @@ async fn run_dispatcher_worker(
         let _guard = span.enter();
 
         match event.payload {
-            EventPayload::PromptInbound { text, images, audio, source } => {
-                info!("📥 Routing inbound prompt (length: {}, images: {}, has_audio: {}, source: {:?})", text.len(), images.len(), audio.is_some(), source);
+            EventPayload::PromptInbound { text, images, audio, source, channel, origin } => {
+                info!("📥 Routing inbound prompt (length: {}, images: {}, has_audio: {}, source: {:?}, channel: {})", text.len(), images.len(), audio.is_some(), source, channel);
 
                 // Track session start
                 active_sessions.insert(event.session_id.clone(), SessionContext {
@@ -219,6 +251,8 @@ async fn run_dispatcher_worker(
                     audio,
                     correlation_id: corr_id.clone(),
                     source: source.clone(),
+                    channel,
+                    origin,
                 };
 
                 let context_msg = ContextBuildPayload {
@@ -323,10 +357,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _io_handle = tokio::spawn(async move {
         info!("👂 Cortex Ingress Listening on 'io.user.msg.text'...");
         while let Some(msg) = user_msg_subscriber.next().await {
-            let (prompt_text, images) = if let Ok(payload) = serde_json::from_slice::<UserMsgPayload>(&msg.payload) {
-                (payload.text, payload.images)
+            let (prompt_text, images, channel) = if let Ok(payload) = serde_json::from_slice::<UserMsgPayload>(&msg.payload) {
+                (payload.text, payload.images, channel_or(&payload.channel, "text"))
             } else if let Ok(text_slice) = std::str::from_utf8(&msg.payload) {
-                (text_slice.to_string(), vec![])
+                (text_slice.to_string(), vec![], "text".to_string())
             } else {
                 warn!("⚠️ Ingression Error: Unsupported message format.");
                 continue;
@@ -338,7 +372,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             dispatcher_io.process_envelope(
                 corr_id,
                 &session_id,
-                EventPayload::PromptInbound { text: prompt_text, images, audio: None, source: None }
+                EventPayload::PromptInbound { text: prompt_text, images, audio: None, source: None, channel, origin: "text" }
             ).await;
         }
     });
@@ -349,10 +383,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _proactive_handle = tokio::spawn(async move {
         info!("👂 Cortex Ingress Listening on 'limbic.proactive.trigger'...");
         while let Some(msg) = proactive_subscriber.next().await {
-            let (prompt_text, trigger_source) = if let Ok(payload) = serde_json::from_slice::<ProactiveTriggerPayload>(&msg.payload) {
-                (payload.prompt, payload.source)
+            let (prompt_text, trigger_source, channel) = if let Ok(payload) = serde_json::from_slice::<ProactiveTriggerPayload>(&msg.payload) {
+                // Le déclencheur exige un salon vocal occupé (io.presence.discord_voice) : Aletheia parle.
+                (payload.prompt, payload.source, channel_or(&payload.channel, "voice"))
             } else if let Ok(text_slice) = std::str::from_utf8(&msg.payload) {
-                (text_slice.to_string(), None)
+                (text_slice.to_string(), None, "voice".to_string())
             } else {
                 warn!("⚠️ Ingression Error: Unsupported proactive trigger format.");
                 continue;
@@ -369,6 +404,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     images: vec![],
                     audio: None,
                     source: Some(trigger_source.unwrap_or_else(|| "proactive".to_string())),
+                    channel,
+                    origin: "voice",
                 }
             ).await;
         }
@@ -399,6 +436,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         images: vec![],
                         audio: None,
                         source: None,
+                        channel: "voice".to_string(),
+                        origin: "voice",
                     }
                 ).await;
             } else {
@@ -435,6 +474,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         images: vec![],
                         audio: Some(payload.audio),
                         source: None,
+                        channel: "voice".to_string(),
+                        origin: "voice",
                     }
                 ).await;
             } else {

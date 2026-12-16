@@ -215,7 +215,11 @@ async def main():
     async def fragment_handler(msg):
         nonlocal suspension
         if is_last(msg):
-            suspension = fragment_end(suspension, time.monotonic())
+            try:
+                channel = json.loads(msg.data.decode()).get("channel")
+            except Exception:
+                channel = None
+            suspension = fragment_end(suspension, time.monotonic(), channel)
 
     # NATS peut manquer au démarrage : la connexion se fait en tâche de fond, et la capture
     # commence sans l'attendre. max_reconnect_attempts=-1 réessaie aussi la première connexion.

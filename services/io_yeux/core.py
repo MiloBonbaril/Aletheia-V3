@@ -99,11 +99,14 @@ def voice_event(state: Suspension, now: float, is_last_end: bool = False) -> Sus
     return replace(state, started=None) if is_last_end else state
 
 
-def fragment_end(state: Suspension, now: float) -> Suspension:
+def fragment_end(state: Suspension, now: float, channel: str | None = None) -> Suspension:
     """lobe.fragment_stream avec is_last. Lève la suspension seulement sans io_voix : sinon, le
-    GPU synthétise encore la voix, et la fin de parole viendra plus tard."""
+    GPU synthétise encore la voix, et la fin de parole viendra plus tard. Une réponse au canal
+    texte n'a pas de voix : sa fin lève la suspension."""
     voice_active = state.voice_seen is not None and now - state.voice_seen <= VOICE_ACTIVE_WINDOW
-    return state if voice_active else replace(state, started=None)
+    if voice_active and channel != "text":
+        return state
+    return replace(state, started=None)
 
 
 def is_suspended(state: Suspension, now: float) -> bool:

@@ -27,7 +27,7 @@ The intelligence is divided between the devices. This keeps the GPU available fo
 the OBS and VTube Studio rendering.
 
 - **Local CPU:** the orchestrator (Rust), the databases (PostgreSQL and Qdrant).
-- **Local GPU:** the LLM inference (llama.cpp), the STT (CTranslate2 with CUDA), the TTS (torch with
+- **Local GPU:** the LLM inference (llama.cpp), the STT (transcribe.cpp with CUDA), the TTS (torch with
   CUDA graphs), the game, VTube Studio and the OBS encoding (NVENC). The LLM, the STT and the TTS
   share the 16 GB of VRAM.
 - **Cloud:** not in use. The Groq and Mistral interfaces are present in the code but they are not
@@ -74,8 +74,8 @@ server, for the cost, the privacy and the control of the model.
 
 ### 🎙️ E. The sensory and motor services (I/O)
 
-- **Ears (STT):** the pipeline is: audio capture → **Silero VAD** → **CTranslate2 and Whisper
-  large-v3-turbo**, on the GPU. It
+- **Ears (STT):** the pipeline is: audio capture → **Silero VAD** → **transcribe.cpp and Nemotron 3.5
+  ASR (Q8_0)**, on the GPU. It
   creates `io.user.speak` events. It processes the local microphone, and also each speaker of a
   Discord voice channel.
 - **Keyboard (text I/O):** a direct text input service. It creates `io.user.msg.text` events.

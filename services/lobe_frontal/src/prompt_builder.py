@@ -11,6 +11,14 @@ logger = logging.getLogger("LobeFrontal.PromptBuilder")
 # Au-delà, l'état de io.vision.state est périmé: io_yeux est arrêté ou mort.
 VISION_MAX_AGE_SECONDS = 90
 
+# Les 16 émotions du visage d'io_visage (../2D_Aletheia/engine/expressions.json), dans l'ordre
+# du fichier, en français. limbic garde le libellé tel quel, et le moteur le résout par ses
+# alias : un libellé hors liste laisse le visage inchangé.
+AVATAR_EMOTIONS = (
+    "neutre", "joyeuse", "contente", "excitée", "en colère", "surprise", "taquine", "triste",
+    "dépitée", "gênée", "effrayée", "fatiguée", "pensive", "amoureuse", "fière", "dégoûtée",
+)
+
 class PromptBuilder:
     def __init__(self, config_dir: str = None):
         if config_dir is None:
@@ -108,7 +116,7 @@ class PromptBuilder:
                         "properties": {
                             "emotion": {
                                 "type": "string",
-                                "description": "Label court de l'émotion ressentie (ex: joyeuse, triste, taquine, en colère)."
+                                "description": "L'émotion que ton visage montre, parmi : " + ", ".join(AVATAR_EMOTIONS) + "."
                             },
                             "intensity": {
                                 "type": "number",
@@ -133,6 +141,42 @@ class PromptBuilder:
             "    <tool name=\"stay_silent\">Silence radio total.</tool>\n"
             "    <tool name=\"set_mood\">Change ton humeur actuelle.</tool>\n"
             "  </tools>"
+        )
+
+    def _build_channels_xml(self) -> str:
+        """Explique les étiquettes de canal (src/channels.py) qui suivent l'horodatage.
+        Texte fixe : le préfixe du prompt système reste en cache dans llama-server."""
+        return (
+            "\n  <channels>\n"
+            "    Après l'horodatage, chaque message porte son canal. Ta réponse part sur le même canal.\n"
+            "    [vocal] : on te parle à voix haute dans le salon vocal. Le texte vient d'une transcription "
+            "automatique : des mots peuvent être mal reconnus, un nom déformé, une phrase coupée. Devine le sens "
+            "le plus probable sans relever les fautes. Si tu ne comprends vraiment pas, demande de répéter. "
+            "Ta réponse est dite par ta voix : parle comme à l'oral, avec des phrases courtes et naturelles. "
+            "Pas de liste, pas de mise en forme, pas de lien, pas d'abréviation ni de symbole que ta voix lirait mal.\n"
+            "    [écrit] : on t'écrit dans le salon textuel. Ta réponse s'affiche comme un message de chat.\n"
+            "  </channels>"
+        )
+
+    def _build_avatar_xml(self) -> str:
+        """Le corps d'Aletheia : l'avatar 2D d'io_visage (dépôt ../2D_Aletheia).
+        Les émotions sont des libellés que le moteur reconnaît (engine/expressions.json, alias
+        sans accent, préfixe de mot) : tests/test_prompt_builder_avatar.py le vérifie."""
+        return (
+            "\n  <avatar>\n"
+            "    Tu as un corps : un avatar 2D animé que les spectateurs voient à l'écran. Cheveux blonds en "
+            "deux tresses avec une mèche rebelle, grandes oreilles de cheval, queue blonde, grandes lunettes "
+            "rondes, yeux verts, ruban vert, chemisier noir et jupe verte.\n"
+            "    Ton visage montre ton humeur, et c'est set_mood qui la change. Il connaît ces émotions : "
+            f"{', '.join(AVATAR_EMOTIONS)}. Un autre mot laisse ton visage tel quel. Sous une intensité de 0.5 "
+            "l'expression reste discrète ; au-dessus, ta bouche change et les effets apparaissent (larmes, "
+            "étincelles, rougeurs, goutte de sueur). Ton humeur retombe seule vers le calme.\n"
+            "    Quand une réplique te fait vraiment réagir, appelle set_mood en même temps que tu réponds : "
+            "les spectateurs le voient tout de suite.\n"
+            "    En vocal, ta bouche suit ta voix et ton corps ponctue seul tes phrases : « oui » fait hocher la "
+            "tête, « non » la secoue, une question la penche, une exclamation te fait sautiller, « haha » te "
+            "fait rire. Pendant qu'on te parle, tu dresses les oreilles et tu regardes la caméra.\n"
+            "  </avatar>"
         )
 
     def _build_mood_xml(self) -> str:
@@ -182,7 +226,9 @@ class PromptBuilder:
             "<system>\n  <persona>", self._read_file("PERSONA.md"), "  </persona>\n  <core_memory>",
             self._read_file("MEMORY.md"), "  </core_memory>\n  <users>", self._read_file("USER.md"),
             "  </users>",
-            self._build_tools_xml()
+            self._build_tools_xml(),
+            self._build_channels_xml(),
+            self._build_avatar_xml(),
         ]
         if self.mood:
             sections.append(self._build_mood_xml())

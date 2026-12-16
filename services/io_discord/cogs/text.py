@@ -53,6 +53,10 @@ class Text(commands.Cog):
             return
 
         data = json.loads(msg.data.decode())
+        # Une réponse au canal voix reste dans le salon vocal (NATS_TOPICS.md,
+        # lobe.fragment_stream). Sans canal (lobe_frontal pas à jour) : elle s'écrit.
+        if data.get("channel") == "voice":
+            return
         text_fragment = data.get("text", "")
 
         if text_fragment:

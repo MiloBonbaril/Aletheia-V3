@@ -18,6 +18,7 @@ logger = logging.getLogger("LobeFrontal")
 
 from dotenv import load_dotenv
 from OpenAI.interface import OpenAIInterface
+from src import channels
 from src.prompt_builder import PromptBuilder
 from src.fragments import take_fragment
 from src.turn_queue import apply_voice_activity, is_for_turn, take_latest, voice_active
@@ -34,6 +35,12 @@ FLOOR_MAX_WAIT_SECONDS = float(os.getenv("FLOOR_MAX_WAIT_SECONDS", "15"))
 # ponytail: marge fixe après la parole libre, pour le trajet io.user.speak → cortex → cortex.prompt
 # (io_oreilles publie la fin de parole juste après le message). À mesurer si un message rate le lot.
 FLOOR_GRACE_SECONDS = 0.2
+# Le paramètre « broadcast » du ticket 0004 : chaque réponse va à tous les modules (texte et voix),
+# quel que soit le canal du message. Faux par défaut : la réponse repart par le canal d'arrivée.
+BROADCAST_OUTPUT = os.getenv("BROADCAST_OUTPUT", "false").lower() in ("1", "true", "yes")
+# correlation_id → destination du tour (src/channels.py). publish_fragment la recopie sur chaque
+# fragment ; un correlation_id inconnu va à tous les modules.
+DESTINATIONS: dict[str, str] = {}
 
 # Configuration LLM forcée sur notre interface optimisée
 interface = OpenAIInterface()
@@ -85,6 +92,7 @@ async def publish_fragment(sequence: int, text: str, is_last: bool, turn_start: 
     et le benchmark s'en sert pour ne pas mélanger deux requêtes qui se chevauchent."""
     await nc.publish("lobe.fragment_stream", json.dumps({
         "sequence": sequence, "text": text, "is_last": is_last, "correlation_id": correlation_id,
+        "channel": DESTINATIONS.get(correlation_id, channels.BROADCAST),
     }).encode())
     if sequence == 0 and turn_start is not None:
         tui_app.append_output(f"⏱ premier fragment à {time.monotonic() - turn_start:.3f}s\n")
@@ -343,7 +351,10 @@ async def main():
         sans-vocal, ou premier tour après le démarrage) : libéré 1 s après le dernier fragment
         si aucun `.start` n'arrive.
         ponytail: plafond fixe de 60 s si le lecteur meurt ; un TTS mort coûte ce plafond à
-        chaque tour pendant les 10 min de VOICE_ACTIVE_WINDOW."""
+        chaque tour pendant les 10 min de VOICE_ACTIVE_WINDOW.
+        Une réponse du canal texte ne passe pas par la voix : aucune fin de parole ne viendra."""
+        if not channels.is_spoken(turn["destination"]):
+            return
         if not voice_active(voice_seen, time.monotonic()):
             try:
                 await asyncio.wait_for(turn["speaking"].wait(), timeout=1.0)
@@ -396,12 +407,15 @@ async def main():
                 for m in skipped:
                     logger.info(f"📥 Message sauté (corr={m['correlation_id'][:8]}...), écrit en mémoire sans réponse.")
                     await history_add("user", prompt_builder.build_user_content_for_db(
-                        m.get("prompt", ""), m.get("images", []), m.get("audio")), ack=True)
+                        channels.tag(channels.origin_of(m)) + m.get("prompt", ""),
+                        m.get("images", []), m.get("audio")), ack=True)
                 if latest is None:
                     logger.info("💤 Prompt proactif périmé jeté : un tour a eu lieu pendant l'attente.")
                     continue
                 turn_start = time.monotonic()
-                current_turn = {"correlation_id": latest["correlation_id"],
+                dest = channels.destination(channels.channel_of(latest), BROADCAST_OUTPUT)
+                DESTINATIONS[latest["correlation_id"]] = dest
+                current_turn = {"correlation_id": latest["correlation_id"], "destination": dest,
                                 "speaking": asyncio.Event(), "silent": asyncio.Event()}
                 context_data = await get_context(latest, rebuild=latest["_stale"] or bool(skipped))
                 if context_data is None:
@@ -412,6 +426,8 @@ async def main():
             except Exception as e:
                 logger.exception(f"Erreur du worker d'inférence: {e}")
             finally:
+                if latest is not None:
+                    DESTINATIONS.pop(latest["correlation_id"], None)
                 for m in batch:
                     if pending_contexts.get(m["correlation_id"]) is m["_context"]:
                         pending_contexts.pop(m["correlation_id"], None)
@@ -421,7 +437,9 @@ async def main():
                     inbox_ready.set()
 
     async def run_turn(data: dict, context_data: dict, turn_start: float):
-        prompt = data.get("prompt", "")
+        # L'étiquette du canal ([vocal], [écrit]) suit l'horodatage : la section <channels> du
+        # prompt système dit au LLM comment lire le message et comment répondre.
+        prompt = channels.tag(channels.origin_of(data)) + data.get("prompt", "")
         images = data.get("images", [])
         audio = data.get("audio", None)
         correlation_id = data["correlation_id"]

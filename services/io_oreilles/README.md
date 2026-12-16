@@ -9,8 +9,10 @@ written in **Rust**.
 - **Voice activity detection (VAD):** it uses **Silero VAD** to find the speech segments and to
   ignore the background noise. It refuses a segment that holds less than 256 ms of speech (see
   below).
-- **Transcription (STT):** it changes the speech into text with **CTranslate2** and the **Whisper**
-  model.
+- **Transcription (STT):** it changes the speech into text with **transcribe.cpp** (ggml) and the
+  **Nemotron 3.5 ASR Streaming 0.6B** model, quantized in **Q8_0** (GGUF).
+- **Vocabulary:** it boosts the words of `config/VOCABULARY.txt` (names such as `Aletheia` or
+  `DaerDestructor`). It reads the file again when the file changes (see below).
 - **Long turns:** it cuts the audio at 25 s and transcribes each part immediately, but it publishes
   one text only, at the end of the turn (see below).
 - **Attack of the first word:** the segment starts 224 ms before the decision of the VAD, so the
@@ -30,39 +32,62 @@ written in **Rust**.
 ### Prerequisites
 
 - `libonnxruntime.so`, for Silero VAD.
-- A Whisper model in the CTranslate2 format.
+- The Nemotron 3.5 ASR model in the GGUF format (751 MB).
+- CMake and, for the GPU build, the CUDA toolkit: the `transcribe-cpp` crate compiles transcribe.cpp
+  and ggml from the source.
 
-### Whisper model
+### STT model
 
 The `model/` directory is not in git. Get the model one time:
 
 ```bash
-pip install huggingface_hub
-python -c "from huggingface_hub import snapshot_download; snapshot_download('deepdml/faster-whisper-large-v3-turbo-ct2', local_dir='model/whisper-large-turbo-ct2')"
+hf download handy-computer/nemotron-3.5-asr-streaming-0.6b-gguf \
+  nemotron-3.5-asr-streaming-0.6b-Q8_0.gguf \
+  --local-dir model/nemotron-3.5-asr-streaming-0.6b
 ```
 
-This repository contains `preprocessor_config.json`. Do not replace it with the file of a different
-model size. `large-v3-turbo` uses **128 mel bands**, and `small` uses 80. ct2rs reads the number of
-bands from this file. A file that does not agree with the weights gives a shape error or a bad
-transcription.
+The service uses the **offline** path of the model (`att_context_size=[56,13]`) on each segment of
+the VAD, not the streaming path of transcribe.cpp. The offline path gives the best accuracy of the
+model, and the vocabulary operates on this path only: the streaming API ignores the terms.
 
-To use `whisper-small` again, get it with the commands below and set `STT_MODEL_PATH`:
+The model needs a locale (`fr-FR`, `en-US`…), or `auto`. A short code such as `fr` becomes `fr-FR`.
 
-```bash
-python -c "from huggingface_hub import snapshot_download; snapshot_download('Systran/faster-whisper-small', local_dir='model/whisper-small-ct2')"
-# ct2rs needs preprocessor_config.json. The Systran repository does not contain it:
-python -c "from huggingface_hub import hf_hub_download; import shutil; shutil.copy(hf_hub_download('openai/whisper-small','preprocessor_config.json'), 'model/whisper-small-ct2/preprocessor_config.json')"
+### Vocabulary
+
+`config/VOCABULARY.txt` holds the words that the model must recognize: one term on each line. A
+term can hold more than one word. `#` starts a comment.
+
 ```
+Aletheia
+Milo
+DaerDestructor
+```
+
+The service reads the file again before a segment when the date of the file changes. Thus an edit
+operates at the next segment, with no restart. The `Config` tab of `services/terminal` edits this
+file. A missing file gives an empty list: the service continues.
+
+The vocabulary is a bias on the greedy RNN-T decoder (shallow fusion, as the phrase boosting of
+NeMo). Each token that continues a term that the model started gets a bonus of 3.0 logits
+(`kVocabularyBoost` in transcribe.cpp). The bonus does not apply to the first token of a term. Thus
+the model must start the word itself: the list corrects the spelling of a word that the audio
+holds, it does not add a word that the audio does not hold. Keep the list short: each term can
+change a common word that starts with the same tokens.
+
+At the start, the service verifies that the model supports a vocabulary. A model with no
+transducer head (CTC) stops the service with an explicit cause.
 
 ### Environment variables
 
 | Variable | Default | Function |
 |---|---|---|
 | `NATS_URL` | `nats://localhost:4222` | The address of the NATS broker. |
-| `STT_LANGUAGE` | `fr` | The transcription language. Set `auto` for the language detection, or a code such as `en`. |
-| `STT_MODEL_PATH` | `model/whisper-large-turbo-ct2` | The path of the CTranslate2 model. |
+| `STT_LANGUAGE` | `fr-FR` | The transcription locale. Set `auto` for the language detection, or a locale such as `en-US`. A short code (`fr`, `en`) becomes the main locale. |
+| `STT_MODEL_PATH` | `model/nemotron-3.5-asr-streaming-0.6b/nemotron-3.5-asr-streaming-0.6b-Q8_0.gguf` | The path of the GGUF model. |
+| `STT_VOCABULARY_PATH` | `config/VOCABULARY.txt` | The path of the vocabulary file. |
+| `STT_LEAD_IN_MS` | `300` | The digital silence before each segment (see below). Change it to measure, not in operation. |
 | `RAW_AUDIO` | not set | Set it to `1` or `true` to publish the raw audio on `io.user.speak.raw` and to skip the transcription. |
-| `ORT_DYLIB_PATH` | found automatically | The path of `libonnxruntime.so`. |
+| `ORT_DYLIB_PATH` | found automatically | The path of `libonnxruntime.so`. The service asks the `onnxruntime` package of `$VIRTUAL_ENV`, then of the `venv/` of the repository, then of `python3`. Without the library, Silero VAD blocks at the first frame, and the service hears nothing. |
 
 The `--discord` flag does not select the raw mode. Without `RAW_AUDIO`, the Discord mode
 transcribes.
@@ -90,7 +115,8 @@ io_oreilles s'arrête : sans ce composant le service n'entend plus rien.
 | Fault | Result |
 |---|---|
 | NATS is absent | code 1, `Failed to connect to NATS` |
-| `STT_MODEL_PATH` is wrong | code 1, `Failed to load Whisper model from …` |
+| `STT_MODEL_PATH` is wrong | code 1, `Failed to load the STT model from …` |
+| The model has no vocabulary support | code 1, `the model … does not support a vocabulary` |
 | `ORT_DYLIB_PATH` is wrong | code 1, `ORT_DYLIB_PATH points at '…', which is not a readable file.` |
 | A VAD, STT or Discord thread stops | code 1, `FATAL — …` with the cause |
 
@@ -104,32 +130,50 @@ See `docs/audits/io_oreilles-2026-09-07.md`, finding F5.
 
 ### GPU (CUDA)
 
-Whisper on a CPU is too slow for real-time speech (see the numbers below). Thus the GPU is not an
-option here. It is the condition to use the voice mode.
+The GPU is the condition to use the voice mode.
 
 ```bash
-CUDAHOSTCXX=g++-15 CUDA_ARCH_LIST="7.5;12.0" cargo build --release --features cuda
+cargo build --release --features cuda
 ```
 
-The command builds CTranslate2 with CUDA. It takes approximately 3 minutes. Two problems can occur:
+The command builds transcribe.cpp and ggml with CUDA. The first build takes approximately 5
+minutes. Two settings apply:
 
-- `CUDAHOSTCXX`: nvcc refuses a compiler that is too recent (gcc 16 here). Give the path of an
-  older gcc.
-- `CUDA_ARCH_LIST`: the list **must contain a minimum of one architecture below 10.0**. ct2rs sends
-  the architectures 10.0 and higher to raw nvcc flags, and keeps the CMake list at `Common`. That
-  list contains `compute_53`, which CUDA 13 does not know (`nvcc fatal: Unsupported gpu
-  architecture`). The value `"7.5;12.0"` operates correctly: `7.5` holds the list, and `12.0`
-  (Blackwell, RTX 50xx) goes to the gencode flags.
+- `.cargo/config.toml` sets `CUDAARCHS = "120"` (Blackwell, RTX 50xx). CMake compiles the CUDA
+  kernels for this architecture only. For a different card, change the value.
+- `build.rs` links `cudart`, `cublas`, `cublasLt` and the CUDA driver. The link manifest of
+  `transcribe-cpp-sys` does not give them in a static build: without `build.rs`, the link fails
+  with `undefined symbol: cudaFree`. `CUDA_PATH` gives the toolkit (`/opt/cuda` by default).
 
-Without the `cuda` feature, the binary stays on the CPU with OpenBLAS. The build selects the device
-(`stt_device()`). You cannot change it during operation.
+Without the `cuda` feature, the binary stays on the CPU. transcribe.cpp selects the backend at the
+start: the log line `STT model: parakeet (…) on backend CUDA0` gives it.
+
+### Silence before the segment
+
+The service adds **300 ms** of digital silence before each segment (`DEFAULT_LEAD_IN_MS` in
+`src/stt.rs`, `STT_LEAD_IN_MS` to measure a different value with no new build). Nemotron loses the
+first word when less than approximately 300 ms of audio comes before it, and the preroll of the
+VAD gives 224 ms only: `Aletheia, dit bonjour` became `dit bonjour`.
+
+Measured on 7 cuts of a segment that starts with this word, and 5 cuts of the single word `Bon.`:
+
+| Silence added | First word kept | `Bon.` transcribed |
+|---|---|---|
+| 0 ms | 2/7 | 5/5 |
+| 150 ms | 3/7 | 5/5 |
+| 250 ms | 6/7 | 4/5 |
+| 300 ms | 7/7 | 4/5 |
+| 500 ms | 7/7 | 3/5 |
+
+A long silence makes the decoder lose a short isolated word. 300 ms is the compromise. The cost is
+1 ms or less. The corpus is synthetic and small: measure again on a real voice.
 
 ### Minimum speech duration
 
-A segment that holds less than **256 ms of speech** does not go to Whisper. The service writes
+A segment that holds less than **256 ms of speech** does not go to the STT model. The service writes
 `Speech discarded` in the log and continues.
 
-Whisper always gives a text. For a sound that is too short, this text is an invention: `Merci.`,
+Whisper, the model before Nemotron, always gave a text. For a sound that is too short, this text was an invention: `Merci.`,
 `Salut !` or `Merci d'avoir regardé cette vidéo !`. The service published these texts on
 `io.user.speak`, because the only filter was an empty text. The entity then answered to a cough.
 
@@ -144,10 +188,12 @@ See `docs/audits/io_oreilles-2026-09-07.md`, finding F1.
 
 ### Long turns of speech
 
-Whisper reads windows of 30 s. A segment of 95 s becomes 4 windows in one batch: 604 ms and
-2306 MiB, and the model loses words at each joint of the windows.
+The measurements of this section come from Whisper, the model before Nemotron. Whisper read
+windows of 30 s. A segment of 95 s became 4 windows in one batch: 604 ms and
+2306 MiB, and the model lost words at each joint of the windows. With Nemotron, the cut at 25 s
+stays: it limits the memory and the time of one transcription.
 
-The service thus cuts the audio at **25 s** and gives each part to Whisper immediately. It does not
+The service thus cuts the audio at **25 s** and gives each part to the model immediately. It does not
 publish these parts. It keeps the text, and it publishes one message on `io.user.speak` when the
 person stops to speak. The parts are joined with a space.
 
@@ -183,7 +229,7 @@ The segment starts **224 ms before** the first frame that the VAD calls speech.
 
 Silero needs a moment to pass its threshold. With room tone and a word that starts with a consonant,
 it fires 1 to 5 frames after the true start of the word (median 2, worst case 160 ms at −24 dB).
-This audio holds the attack of the first word, and Whisper needs it: with 200 ms removed,
+This audio holds the attack of the first word, and the model needs it (measured with Whisper): with 200 ms removed,
 `J'ai lancé le benchmark` becomes `et lance le…`.
 
 Measured on 20 segments with room tone at −36 dB, with and without this audio: 4 segments give a
@@ -197,31 +243,57 @@ The limit is `PREROLL_FRAMES` in `src/segmenter.rs`.
 
 See `docs/audits/io_oreilles-2026-09-07.md`, finding F4.
 
-### Compute type
+### Quantization
 
-The service asks for `INT8_FLOAT16` (`src/main.rs`). CTranslate2 quantizes the weights to 8-bit
-integers when it loads the model, and it computes in 16-bit floating point. The model on disk stays
-in float16.
-
-On an RTX 5070 Ti, `AUTO` selects `int8_float16` too. Thus this setting changes nothing on this
-card. It makes the VRAM budget the same on each card, because `AUTO` can select a different type on
-different hardware. The difference is large: see the table below.
+The file is quantized in **Q8_0** on disk. The quantization of the file is the quantization of the
+computation: there is no compute type to select. The model card gives 7.90 % WER (FLEURS en) for
+Q8_0 against 7.97 % for F16, and 10.78 % on FLEURS fr. To use a different quantization, download
+the file and set `STT_MODEL_PATH`.
 
 ### STT benchmark
 
 ```bash
-cargo run --release --bin bench_stt -- --dir /path/to/wavs --device cpu
-cargo run --release --features cuda --bin bench_stt -- --dir /path/to/wavs --device cuda
+cargo run --release --features cuda --bin bench_stt -- --dir /path/to/wavs
+cargo run --release --features cuda --bin bench_stt -- --dir /path/to/wavs --vocabulary ''
 ```
+
+The bench uses `src/stt.rs`, the module of the service: same model, same locale
+(`STT_LANGUAGE`), same silence before the segment, same vocabulary. The build gives the device.
 
 | Option | Default | Function |
 |---|---|---|
 | `--dir` | — | The directory of the 16 kHz mono WAV files. |
-| `--device` | `cpu` | `cpu` or `cuda`. |
-| `--model` | `model/whisper-large-turbo-ct2` | The path of the model. |
-| `--compute` | `int8_float16` | `auto`, `float16`, `int8` or `int8_float16`. |
+| `--model` | the Q8_0 GGUF | The path of the model. |
+| `--vocabulary` | `config/VOCABULARY.txt` | The vocabulary file. `''` measures with no vocabulary. |
 | `--repeats` | 3 | The number of measurements for each file. |
-| `--threads` | 16 | The CPU threads for each replica. |
+
+Measured on 8 French segments (27.6 s of audio) that Audio8 (`io_voix`, voice Unicorn) made from
+sentences with the names of the vocabulary, on an RTX 5070 Ti, 3 measurements for each file:
+
+| Configuration | Median | p90 | Max | Real-time factor | VRAM |
+|---|---|---|---|---|---|
+| Nemotron Q8_0, vocabulary of 4 terms | 77 ms | 81 ms | 108 ms | 0.021× | 1074 MiB |
+| Nemotron Q8_0, no vocabulary | 72 ms | 74 ms | 78 ms | 0.020× | — |
+
+A second campaign, with Discord at 200 % of the CPU, gives 117 to 135 ms as the median: the greedy
+RNN-T decoder runs a loop of small steps, and the load of the CPU moves it. Compare only inside one
+campaign. The VRAM is the process of the service in operation, from `nvidia-smi`.
+
+On this corpus, the vocabulary and its text correction change the names as follows:
+
+| Said | No vocabulary | With `config/VOCABULARY.txt` |
+|---|---|---|
+| Salut Aletheia | Salut à l'étéa | Salut Aletheia |
+| Aletheia, dis bonjour | Aletia, dit bonjour | Aletheia, dit bonjour |
+| Beyou rejoint | Beyu rejoint | Beyou rejoint |
+| Est-ce que Milo t'a parlé | Est-ce que Milot a parlé | Est-ce que Milo a parlé |
+| DaerDestructor a gagné | Daelir Tortura a gagné | Daer Tortura a gagné |
+
+`DaerDestructor` needs its variants (`DaerDestructor = Daer Tortura, Ader et Teftora`): with them,
+the 8 segments give the 8 names correctly. The voice is synthetic. Read the `Transcribed` lines of
+the log with a real voice to find the real variants.
+
+#### Previous model: Whisper (CTranslate2)
 
 Measured on 20 French segments (62.7 s of audio), on an RTX 5070 Ti, with `STT_LANGUAGE=fr`, and
 3 measurements for each file. The VRAM column is the peak of the process alone, from `nvidia-smi`.
@@ -252,8 +324,8 @@ An older measurement on 28 real segments (61.9 s), with `whisper-small`, gives 1
 median on the CPU (OpenBLAS, 16 threads), which is 4.64 times the real time. The CPU is not usable
 for a conversation.
 
-Whisper fills each segment to a window of 30 s. Thus the length of the segment has almost no effect
-on the cost.
+Whisper filled each segment to a window of 30 s. Thus the length of the segment had almost no effect
+on the cost. Nemotron encodes the real length of the segment.
 
 These times are not in the 300 ms end-to-end budget. `io.user.speak` is an ingress point of the
 benchmark graph, thus the budget starts after the transcription. The VAD adds 600 ms of silence
@@ -264,6 +336,10 @@ before the transcription starts (`SILENCE_FRAMES_TO_END` in `src/segmenter.rs`).
 | File | Function |
 |---|---|
 | `src/main.rs` | Audio capture, mode selection, transcription and publication. |
+| `src/stt.rs` | The STT model (transcribe.cpp), the locale and the silence before the segment. |
+| `src/vocabulary.rs` | The vocabulary file, its reload and the correction of the text. |
+| `config/VOCABULARY.txt` | The words that the model must recognize. |
+| `build.rs` | The CUDA links of the GPU build. |
 | `src/segmenter.rs` | The VAD segmentation, with a key for each audio source. |
 | `src/discord_audio.rs` | The Discord frame decoding and one pipeline for each speaker. |
 | `src/bin/bench_stt.rs` | The STT benchmark. |
@@ -278,6 +354,9 @@ The tests cover the mode selection, the construction of the transcription event,
 mono downmix of the Discord audio, and the VAD segmentation of `src/segmenter.rs`: the start and the
 end of a segment, the discard of a burst too short to be a word, the forced cut of a long turn, and
 the preroll. They also cover `SpeakerPipeline::flush`, which closes the turn of a speaker who left.
+The tests of `src/vocabulary.rs` cover the file format, the reload of the file, and the correction
+of the text: the variants, the near forms of a long term, and the ordinary speech that must stay
+the same. The tests do not load the model. `cargo test --features cuda` compiles the GPU build.
 
 The toolchain of this machine is in `/mnt/forge/.rustup`. A shell that does not read `~/.zshrc`
 must set `RUSTUP_HOME=/mnt/forge/.rustup` and `CARGO_HOME=/mnt/forge/.cargo`, or `rustup` finds no

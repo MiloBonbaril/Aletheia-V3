@@ -4,9 +4,10 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-ct2rs = { version = "0.9.18", default-features = false, features = ["whisper", "openblas"] }
-# GPU : `cargo build --release --features cuda`. Compile CTranslate2 avec CUDA
-# (~15 min la première fois). Voir README pour CUDA_ARCH_LIST / CUDAHOSTCXX.
+# STT : Nemotron 3.5 ASR (GGUF) par transcribe.cpp, bâti sur ggml. Le crate compile la
+# bibliothèque C++ depuis les sources (CMake) et la lie en statique.
+# GPU : `cargo build --release --features cuda`. Voir README.
+transcribe-cpp = { version = "0.6.0", default-features = false }
 
 tokio = { version = "1.37", features = ["full"] }
 async-nats = "0.34"
@@ -24,6 +25,6 @@ ort = { version = "=2.0.0-rc.12", features = ["load-dynamic"] }
 base64 = "0.22"
 
 [features]
-# Bascule GPU : le code choisit ct2rs::Device::CUDA quand cette feature est active
-# (cf. stt_device() dans src/main.rs). Sans elle, build CPU/OpenBLAS inchangé.
-cuda = ["ct2rs/cuda"]
+# Bascule GPU : ggml est compilé avec son backend CUDA. Sans cette feature, le build est
+# CPU seul. Le code ne choisit pas le backend : transcribe.cpp prend le GPU quand il existe.
+cuda = ["transcribe-cpp/cuda"]

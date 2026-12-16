@@ -133,6 +133,10 @@ async def main():
             sequence = data.get("sequence", 0)
             is_last = data.get("is_last", False)
             correlation_id = data.get("correlation_id", "")
+            # Une réponse au canal texte ne passe pas par la voix (NATS_TOPICS.md,
+            # lobe.fragment_stream). Sans canal (lobe_frontal pas à jour) : la voix la dit.
+            if data.get("channel") == "text":
+                return
 
             def publish_audio(samples):
                 task = asyncio.create_task(

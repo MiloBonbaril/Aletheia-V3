@@ -45,7 +45,11 @@ The services are in `services/<name>`. Their names come from a brain metaphor.
   the others to the history with no answer. It stays busy until Aletheia stops speaking
   (`io.voice.speak.end` with `is_last`). A proactive prompt gives its place to a user message, and a
   proactive prompt that waited is dropped. `src/turn_queue.py` holds the choice; `NATS_TOPICS.md`
-  (`cortex.prompt`) gives the rules. An
+  (`cortex.prompt`) gives the rules. Each message has a **channel** (`text`, `voice` or
+  `broadcast`), and the answer goes back by the same channel: a voice answer never goes to the text
+  modules, and a text answer is never spoken. `src/channels.py` holds the rule, and
+  `NATS_TOPICS.md` ("Channels") gives the contract. The system prompt explains the channel tags
+  (`<channels>`) and the 2D avatar (`<avatar>`): see `PROMPTING.md`. An
   embedded Textual TUI (`tui.py`) shows the prompt, the output and the tool activity. The persona,
   the knowledge and the user data are Markdown files in `config/` (`PERSONA.md`, `MEMORY.md`,
   `USER.md`). An edit changes the behavior with no code change and with no restart:
@@ -85,10 +89,13 @@ The services are in `services/<name>`. Their names come from a brain metaphor.
   (`limbic.mood.set` in, `limbic.mood.update` out, with a decay to a neutral baseline). It holds a
   boredom gauge that starts a proactive interaction (`limbic.proactive.trigger`) behind a presence
   gate and a time gate. It asks the lobe_frontal for the subject.
-- **io_oreilles** (Rust) — STT: microphone capture → Silero VAD → CTranslate2 and Whisper →
-  `io.user.speak`. The default model is `whisper-large-v3-turbo` (`model/whisper-large-turbo-ct2`,
-  `INT8_FLOAT16`), and the default language is `fr`: the language detection costs 79 ms more for
-  each segment. With `--discord`, it processes the per-speaker PCM audio from `io_discord` instead
+- **io_oreilles** (Rust) — STT: microphone capture → Silero VAD → transcribe.cpp (ggml) and
+  Nemotron 3.5 ASR Streaming 0.6B → `io.user.speak`. The model is the GGUF in Q8_0
+  (`model/nemotron-3.5-asr-streaming-0.6b/`). The service calls the offline path of the model on
+  each VAD segment, because the vocabulary operates on this path only. The default locale is
+  `fr-FR`. `config/VOCABULARY.txt` holds the words that the model must recognize (one term on each
+  line). The service reads it again when it changes, and the `Config` tab of `services/terminal`
+  edits it. With `--discord`, it processes the per-speaker PCM audio from `io_discord` instead
   of the local microphone, with one VAD pipeline for each speaker. A speaker with no frame for 1 s
   has left: the service closes the open turn of that speaker and publishes it. The GPU build
   (`--features cuda`) is necessary for real-time speech.
@@ -230,7 +237,8 @@ Each service reads its own `.env` file. The Python services use `python-dotenv`.
 the address `nats://localhost:4222` in their source code.
 
 - lobe_frontal: `LLM_MODEL`, `TEMPERATURE`, `TOP_P`, `REASONING_EFFORT`, `MAX_CONCURRENT_INFERENCE`,
-  `FLOOR_MAX_WAIT_SECONDS` (15 s by default: the maximum wait for the free floor).
+  `FLOOR_MAX_WAIT_SECONDS` (15 s by default: the maximum wait for the free floor),
+  `BROADCAST_OUTPUT` (false by default: each answer goes to all the modules when true).
   Keep `MAX_CONCURRENT_INFERENCE` at 1: llama-server runs with `--parallel 1`, and the value 2 lets
   a `lobe.topic.generate` run during a turn.
 - hippocampe: `POSTGRES_URL`, `QDRANT_URL`, `QDRANT_PORT`, `RAG_SCORE_THRESHOLD` (0.75),
@@ -244,7 +252,7 @@ the address `nats://localhost:4222` in their source code.
   `COMMAND_PREFIX`
 - io_voix: `A8_QUANT`, `A8_VOICE_WAV`, `A8_VOICE_TEXT`, `A8_CHUNK_SCHEDULE`, `A8_MODEL_DIR`,
   `A8_TEMPERATURE`, `A8_TOP_P`, `A8_TOP_K`, `A8_MAX_FRAMES`, `MUTE_LOCAL_PLAYBACK`
-- io_oreilles: `STT_LANGUAGE`, `STT_MODEL_PATH`, `RAW_AUDIO`, `ORT_DYLIB_PATH`
+- io_oreilles: `STT_LANGUAGE`, `STT_MODEL_PATH`, `STT_VOCABULARY_PATH`, `RAW_AUDIO`, `ORT_DYLIB_PATH`
 - io_yeux: `IO_YEUX_SCREEN`, `IO_YEUX_CAPTURE_FPS`, `IO_YEUX_CHANGE_THRESHOLD`,
   `IO_YEUX_HEARTBEAT_SECONDS`, `IO_YEUX_IDENTICAL_THRESHOLD`, `IO_YEUX_MAX_TOKENS`,
   `IO_YEUX_REASONING_BUDGET`, `IO_YEUX_LLAMA_URL`, `IO_YEUX_DEBUG_DIR`

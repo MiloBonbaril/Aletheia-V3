@@ -118,6 +118,9 @@ class Chat:
             return
         if self._pending is None:
             self._pending = self._add("aletheia", "")
+            # The console is a supervision window: it shows every answer, also the answers
+            # of the voice channel that no text module writes. It marks them.
+            self._pending["channel"] = data.get("channel")
         self._pending["text"] += data.get("text") or ""
         if data.get("is_last"):
             # `stay_silent` gives a last fragment with no text: the turn is a

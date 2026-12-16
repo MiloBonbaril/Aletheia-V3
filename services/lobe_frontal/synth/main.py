@@ -53,6 +53,7 @@ from openai import AsyncOpenAI
 from eval.fixtures import CONFIG_DIR, config_hashes
 from eval.stream import _EN_WORDS, _FR_WORDS, _WORD_PATTERN, XML_LEAK_PATTERN
 from mood import MoodState, apply_set, decay
+from src import channels
 from src.prompt_builder import PromptBuilder
 
 SYNTH_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -727,13 +728,14 @@ def conv_sim_system(conv: Conversation) -> str:
 
 
 def format_prompt(conv: Conversation, human: dict) -> str:
-    """Le texte de cortex.prompt, au format exact de chaque entrée."""
+    """Le texte de cortex.prompt, au format exact de chaque entrée, avec l'étiquette de canal
+    que lobe_frontal ajoute (src/channels.py)."""
     if conv.channel == "local":
-        return human["text"]                                  # micro local : pas de nom
+        return channels.tag(channels.VOICE) + human["text"]    # micro local : pas de nom
     name = human["persona"]["display_name"]
     if human["voice"]:
-        return f"{name}: {human['text']}"                     # cortex, transcript_prompt_text
-    return f"{name} said: {human['text']}"                    # io_discord/cogs/text.py
+        return channels.tag(channels.VOICE) + f"{name}: {human['text']}"  # cortex, transcript_prompt_text
+    return channels.tag(channels.TEXT) + f"{name} said: {human['text']}"  # io_discord/cogs/text.py
 
 
 def draw_intent(conv: Conversation, rng: random.Random) -> tuple[str, str]:
@@ -764,7 +766,9 @@ async def run_conversation(chat, conv: Conversation, cfg: dict, rng: random.Rand
         sample, topic = await topic_turn(chat, conv)
         emit(sample, meta(round=0, intent="topic"))
         conv.transcript.append("(Aletheia s'ennuie et lance d'elle-même un sujet)")
-        sample = await aletheia_turn(chat, conv, TOPIC_PREFIX + topic if topic else PLACEHOLDER_TOPIC, rng)
+        # Le cortex envoie un prompt proactif sur le canal voice : lobe_frontal ajoute « [vocal] ».
+        opener = TOPIC_PREFIX + topic if topic else PLACEHOLDER_TOPIC
+        sample = await aletheia_turn(chat, conv, channels.tag(channels.VOICE) + opener, rng)
         emit(sample, meta(round=0, intent="proactif"))
 
     for round_ in range(1, conv.rounds + 1):
@@ -826,12 +830,14 @@ def load_seeds(path: str | None, personas: list[dict]) -> tuple[dict, list[str],
     alias = {n: p["id"] for p in personas for n in [p["display_name"], *p.get("aliases", [])]}
     speaker = re.compile(r"(.{1,40}?) said(?: \(voice\))?: (.*)|([^:\[\]{<]{1,30}): (.*)", re.S)
     # Les anciens formats (contenu JSON, horodatage <|...|>) ne passent plus par la production.
+    # Une étiquette de canal en tête ([vocal], [écrit]) est le format actuel : elle passe.
+    untag = lambda s: s.removeprefix(channels.tag(channels.VOICE)).removeprefix(channels.tag(channels.TEXT))
     rows = [r for r in data["postgres"]["rows"]
             if r["role"] in ("user", "assistant", "tool") and isinstance(r["content"], str)
-            and r["content"][:1] not in "[{<"]
+            and untag(r["content"])[:1] not in "[{<"]
     styles: dict[str, list[str]] = {}
     for row in rows:
-        match = speaker.match(row["content"]) if row["role"] == "user" else None
+        match = speaker.match(untag(row["content"])) if row["role"] == "user" else None
         if not match:
             continue
         name, text = (match.group(1), match.group(2)) if match.group(1) else (match.group(3), match.group(4))

@@ -11,6 +11,9 @@ use std::path::PathBuf;
 mod segmenter;
 use segmenter::{FrameOutcome, VadSegmenter};
 
+mod stt;
+mod vocabulary;
+
 mod discord_audio;
 use discord_audio::{stereo_i16_to_mono_f32, DiscordVoiceFrame, SpeakerPipeline};
 
@@ -50,20 +53,6 @@ fn voice_activity(speaker: Speaker, speaking: bool) -> (&'static str, Vec<u8>) {
 /// NATS sur `hippocampe.context.ready`, bloquant tout le pipeline.
 fn is_raw_mode(raw_audio_env: Option<&str>) -> bool {
     matches!(raw_audio_env, Some("true") | Some("1"))
-}
-
-/// GPU quand le binaire est compilé avec `--features cuda`, CPU sinon. Le choix est
-/// figé à la compilation : `Device::CUDA` n'existe que si CTranslate2 a été bâti
-/// avec CUDA, un fallback à l'exécution n'aurait rien à quoi retomber.
-fn stt_device() -> ct2rs::Device {
-    #[cfg(feature = "cuda")]
-    {
-        ct2rs::Device::CUDA
-    }
-    #[cfg(not(feature = "cuda"))]
-    {
-        ct2rs::Device::CPU
-    }
 }
 
 /// Arrête le processus sur une panne qui rend l'écoute impossible.
@@ -180,8 +169,40 @@ fn create_wav_data(samples: &[f32]) -> Vec<u8> {
 
 /// Try to locate libonnxruntime.so for the `ort` crate's `load-dynamic` feature.
 fn find_ort_dylib() -> Option<PathBuf> {
-    // 1. Try asking Python where onnxruntime is installed
-    if let Ok(output) = std::process::Command::new("python3")
+    // 1. Ask Python where onnxruntime is installed. The venv of the repository comes first:
+    // onnxruntime is there, not in the system Python, and the daemon of `services/terminal`
+    // starts this binary with no activated venv.
+    let mut pythons: Vec<PathBuf> = Vec::new();
+    if let Ok(venv) = std::env::var("VIRTUAL_ENV") {
+        pythons.push(PathBuf::from(venv).join("bin/python"));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        // <repo>/services/io_oreilles/target/release/io_oreilles → <repo>/venv/bin/python
+        if let Some(repo) = exe.ancestors().nth(5) {
+            pythons.push(repo.join("venv/bin/python"));
+        }
+    }
+    pythons.push(PathBuf::from("python3"));
+    for python in pythons {
+        if let Some(path) = ort_dylib_from_python(&python) {
+            return Some(path);
+        }
+    }
+
+    // 2. Check alongside the executable
+    if let Ok(exe) = std::env::current_exe() {
+        let candidate = exe.parent().unwrap().join("libonnxruntime.so");
+        if candidate.exists() {
+            return Some(candidate);
+        }
+    }
+
+    None
+}
+
+/// The libonnxruntime.so of the onnxruntime package of one Python interpreter, if it has one.
+fn ort_dylib_from_python(python: &std::path::Path) -> Option<PathBuf> {
+    if let Ok(output) = std::process::Command::new(python)
         .args(["-c", "import onnxruntime; import os; print(os.path.join(os.path.dirname(onnxruntime.__file__), 'capi'))"])
         .output()
     {
@@ -199,15 +220,6 @@ fn find_ort_dylib() -> Option<PathBuf> {
             }
         }
     }
-
-    // 2. Check alongside the executable
-    if let Ok(exe) = std::env::current_exe() {
-        let candidate = exe.parent().unwrap().join("libonnxruntime.so");
-        if candidate.exists() {
-            return Some(candidate);
-        }
-    }
-
     None
 }
 
@@ -216,7 +228,7 @@ async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info,ort=warn")),
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info,ort=warn,transcribe_cpp=warn")),
         )
         .init();
     info!("Starting io_oreilles service");
@@ -606,7 +618,7 @@ async fn main() -> Result<()> {
     let raw_mode = is_raw_mode(std::env::var("RAW_AUDIO").ok().as_deref());
 
     if raw_mode {
-        info!("Running in RAW AUDIO mode. Whisper model will NOT be loaded.");
+        info!("Running in RAW AUDIO mode. The STT model will NOT be loaded.");
         // ponytail: le mode brut ignore le drapeau et publie chaque morceau. Le plafond de 25 s
         // lui fait du bien : il borne le payload base64, qui dépassait le `max_payload` NATS sur
         // les longs tours de parole. Un tour coupé donne plusieurs messages, pas un tronqué.
@@ -643,67 +655,31 @@ async fn main() -> Result<()> {
     } else {
         // 6. Thread 3 (STT) inside Tokio Runtime
         info!("Loading STT model...");
-        // Initialisation propre d'une structure avec mise à jour des champs qui nous intéressent
-        let whisper_config = ct2rs::Config {
-            // 1. Le Métal (GPU si compilé avec --features cuda, cf. stt_device)
-            device: stt_device(),
-
-            // 2. Le Moteur Mathématique
-            // INT8 sur les poids, accumulation en float16. CTranslate2 quantise au
-            // chargement ; le modèle sur disque reste en float16.
-            // Attention : `AUTO` choisit déjà int8_float16 sur cette carte, donc ce
-            // réglage ne fait rien gagner ici. Il fige le budget VRAM au lieu de le
-            // laisser dépendre du GPU : mesuré sur large-v3-turbo, 1602 Mio en
-            // int8_float16 contre 2658 Mio en float16 forcé. Un écart de 1 Go décide
-            // si le STT tient sur la carte à côté de gemma et d'Audio8.
-            // ponytail: pas de branche CPU. Sans support float16, CTranslate2 retombe
-            // seul sur int8_float32 — et le CPU n'est de toute façon pas temps réel ici.
-            compute_type: ct2rs::ComputeType::INT8_FLOAT16,
-
-            // 3. Le Cerveau (L'ex-intra_threads)
-            num_threads_per_replica: 16,
-
-            // 4. Parallélisme Tensoriel
-            tensor_parallel: false,
-
-            // 5. Indexation Matérielle
-            device_indices: vec![0],
-
-            // 6. Gestion Asynchrone Interne
-            max_queued_batches: 0,
-
-            // 7. Affinité CPU (Pinning)
-            cpu_core_offset: -1,
-        };
         let model_path = std::env::var("STT_MODEL_PATH")
-            .unwrap_or_else(|_| "model/whisper-large-turbo-ct2".to_string());
-        let whisper = ct2rs::Whisper::new(&model_path, whisper_config)
-            .with_context(|| format!("Failed to load Whisper model from {model_path}. See README."))?;
-        let whisper_options = ct2rs::WhisperOptions::default();
-        // Le français par défaut. Sans valeur, ct2rs passe `None` et Whisper détecte la langue
-        // à chaque segment : une passe d'encodeur en plus, mesurée à 73 ms, soit 44 % du temps
-        // de transcription (165 ms contre 92 ms sur le corpus de bench). Aletheia parle français
-        // avec un utilisateur français, donc ce budget n'achète rien.
-        // Le garde-fou reste : `STT_LANGUAGE=auto` rend la détection, `STT_LANGUAGE=en` force
-        // l'anglais. Rebâtir CTranslate2 avec CUDA prend un quart d'heure — ça ne doit pas être
-        // le prix d'un changement de langue.
-        let stt_language: Option<String> = match std::env::var("STT_LANGUAGE").as_deref() {
-            Ok("auto") => None,
-            Ok(lang) if !lang.is_empty() => Some(lang.to_string()),
-            _ => Some("fr".to_string()),
-        };
+            .unwrap_or_else(|_| stt::DEFAULT_MODEL_PATH.to_string());
+        let vocabulary_path = std::env::var("STT_VOCABULARY_PATH")
+            .unwrap_or_else(|_| stt::DEFAULT_VOCABULARY_PATH.to_string());
+        // Le français par défaut (`fr-FR`), cf. `stt::resolve_language`.
+        let language = stt::resolve_language(std::env::var("STT_LANGUAGE").ok().as_deref());
+        // Le modèle se charge ici, pas dans le fil : une panne de chargement sort par `?` au
+        // démarrage, avec sa cause.
+        let mut engine = stt::Stt::load(
+            std::path::Path::new(&model_path),
+            language,
+            vocabulary::Vocabulary::new(vocabulary_path),
+        )?;
 
-        // `whisper.generate` est du calcul synchrone (CPU ou GPU) : le laisser sur la boucle
+        // La transcription est du calcul synchrone (CPU ou GPU) : la laisser sur la boucle
         // Tokio bloquait tout le runtime, y compris les publications NATS. En mode Discord,
         // un VAD par locuteur alimente ce même canal, donc plusieurs segments s'enchaînent.
-        // On le sort donc sur un thread dédié — un seul, la sérialisation reste voulue
-        // (une seule réplique CTranslate2 ; les segments d'un même tour restent ordonnés).
+        // On la sort donc sur un thread dédié — un seul, la sérialisation reste voulue
+        // (une seule session ; les segments d'un même tour restent ordonnés).
         // ponytail: thread simple plutôt que pool. Plafond assumé : un locuteur B attend la
-        // fin de la transcription du locuteur A. Passer à N répliques si ça se voit.
+        // fin de la transcription du locuteur A. Passer à N sessions si ça se voit.
         let tx_out_stt = tx_out.clone();
         std::thread::spawn(move || {
             info!("STT ready (language: {}). Waiting for speech events...",
-                stt_language.as_deref().unwrap_or("auto-detect"));
+                engine.language().unwrap_or("auto-detect"));
             // Texte des morceaux déjà transcrits d'un tour de parole en cours, par identifiant de
             // locuteur (clé `None` pour le micro local) : un changement de pseudo au milieu du
             // tour ne coupe pas le texte en deux. On recolle et on publie une seule fois, quand
@@ -716,17 +692,15 @@ async fn main() -> Result<()> {
             while let Some((speech, speaker, is_final)) = rx_speech.blocking_recv() {
                 info!("Received speech chunk of len {}", speech.len());
                 let start = std::time::Instant::now();
-                let lang = stt_language.as_deref();
-                match whisper.generate(&speech, lang, false, &whisper_options) {
-                    Ok(result) => {
-                        let text = result.join(" ").trim().to_string();
+                match engine.transcribe(&speech) {
+                    Ok(text) => {
                         info!("Transcribed in {:?}: {}", start.elapsed(), text);
                         if !text.is_empty() {
                             pending.entry(speaker.as_ref().map(|(id, _)| id.clone())).or_default().push(text);
                         }
                     }
                     Err(e) => {
-                        error!("Whisper transcription failed: {}. Try setting STT_LANGUAGE=fr (or en, etc.)", e);
+                        error!("STT transcription failed: {}", e);
                     }
                 }
 

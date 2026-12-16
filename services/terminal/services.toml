@@ -471,3 +471,10 @@ path = "services/lobe_frontal/config/USER.md"
 service = "lobe_frontal"
 hot_reload = true
 note = "Who speaks to her, in the <users> section of the prompt."
+
+[[config_file]]
+name = "VOCABULARY.txt"
+path = "services/io_oreilles/config/VOCABULARY.txt"
+service = "io_oreilles"
+hot_reload = true
+note = "The words that the STT must recognize: one term on each line. io_oreilles and io_oreilles_discord read it again at the next segment."

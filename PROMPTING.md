@@ -30,6 +30,14 @@ The prompt is in one `<system>` element. Each section has a different function:
     </tool>
   </tools>
 
+  <channels>
+    <!-- The meaning of the channel tags [vocal] and [écrit], and how to answer on each channel -->
+  </channels>
+
+  <avatar>
+    <!-- The 2D avatar of io_visage: the body, the 16 emotions of the face, the automatic gestures -->
+  </avatar>
+
   <mood>
     <!-- The current mood of Aletheia. The lobe_frontal injects the last state that
          limbic published on limbic.mood.update. The section is absent while no mood
@@ -47,8 +55,45 @@ The prompt is in one `<system>` element. Each section has a different function:
 </system>
 ```
 
-The `<persona>`, `<core_memory>`, `<users>` and `<tools>` sections are always present. The
+The `<persona>`, `<core_memory>`, `<users>`, `<tools>`, `<channels>` and `<avatar>` sections are
+always present. The `<channels>` and `<avatar>` sections are fixed text in `prompt_builder.py`: they
+do not change from one turn to the next, thus they stay in the prefix cache. The
 `<mood>`, `<recall>` and `<context>` sections are present only when there is content for them.
+
+## 🧭 The channel tag (user messages)
+
+Each user message has a channel (`NATS_TOPICS.md`, "Channels"). The `lobe_frontal` writes the tag of
+the channel after the time stamp: `[vocal]` for a message that `io_oreilles` heard, `[écrit]` for a
+message that somebody wrote. A proactive prompt has the `[vocal]` tag, because Aletheia says it. The
+tag also goes into the history, thus the LLM sees the channel of each old message.
+
+The `<channels>` section tells the LLM:
+
+- A `[vocal]` message comes from an automatic transcription. It can contain wrong words, a wrong
+  name or a cut sentence. The LLM finds the probable meaning, and it asks for a repetition only when
+  it does not understand.
+- A `[vocal]` answer is spoken. The LLM speaks as people speak: short sentences, no list, no
+  formatting, no link, no symbol.
+- An `[écrit]` answer shows as a chat message.
+
+```text
+[2026-12-16 17:02:11] [vocal] Milo: tu peux m'expliquer le rig de tes oreilles
+```
+
+`src/channels.py` holds the tags. `synth/` writes the same tags, thus the training data and the
+production use the same format.
+
+## 🦊 The `<avatar>` section
+
+The avatar of `io_visage` (`../2D_Aletheia`) is the body of Aletheia. The `<avatar>` section
+describes it, and it gives the 16 emotions that the face can show. `AVATAR_EMOTIONS` in
+`prompt_builder.py` holds the list. The `emotion` parameter of `set_mood` gives the same list. The
+engine of the avatar resolves a free label with its aliases: a label outside the list leaves the face
+unchanged. `tests/test_prompt_builder_avatar.py` checks that each label of the list resolves to a
+different emotion of `engine/expressions.json`.
+
+The section also tells the LLM that the body adds the gestures by itself in a voice answer (a nod
+on "oui", a head shake on "non", a tilt on a question). The LLM does not choose the gestures.
 
 ## 👁️ The `<vision>` block (last user message)
 
@@ -88,7 +133,7 @@ The LLM uses function calling to control its memory, its mood and its silence.
 | `get_from_memory` | Active RAG search | For a complex or specific search that the automatic `<recall>` did not cover. |
 | `save_to_memory` | RAG storage | When Aletheia learns new and important information. |
 | `stay_silent` | Flow control | To ignore a user, or to obey a request for silence. It generates no text. |
-| `set_mood` | Mood | When a strong emotion occurs (joy, sadness, anger, a wish to tease). It takes `emotion`, `intensity` (0 to 1) and an optional free `description`. |
+| `set_mood` | Mood | When a strong emotion occurs (joy, sadness, anger, a wish to tease). It takes `emotion` (one of the 16 emotions of the avatar), `intensity` (0 to 1) and an optional free `description`. The face of the avatar shows it. |
 
 Notes:
 

@@ -76,3 +76,10 @@ def test_the_suspension_ends_after_30_seconds_without_a_signal():
     state = interaction_started(Suspension(), T0)
     assert is_suspended(state, T0 + SUSPENSION_TIMEOUT - 0.1)
     assert not is_suspended(state, T0 + SUSPENSION_TIMEOUT)
+
+
+def test_with_voice_the_last_fragment_of_a_text_answer_lifts_the_suspension():
+    # Une réponse au canal texte ne passe pas par io_voix : aucune fin de parole ne viendra.
+    state = interaction_started(voice_event(Suspension(), T0 - 60), T0)
+    assert not is_suspended(fragment_end(state, T0 + 2, "text"), T0 + 2)
+    assert is_suspended(fragment_end(state, T0 + 2, "voice"), T0 + 3)
