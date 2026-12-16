@@ -10,7 +10,8 @@ written in **Rust**.
   ignore the background noise. It refuses a segment that holds less than 256 ms of speech (see
   below).
 - **Transcription (STT):** it changes the speech into text with **transcribe.cpp** (ggml) and the
-  **Nemotron 3.5 ASR Streaming 0.6B** model, quantized in **Q8_0** (GGUF).
+  **Parakeet TDT 0.6B v3** model, quantized in **Q8_0** (GGUF). Parakeet replaced Nemotron 3.5 ASR
+  on 2026-12-16: on real Discord speech, it gives a third of the errors (see "Real speech").
 - **Vocabulary:** it boosts the words of `config/VOCABULARY.txt` (names such as `Aletheia` or
   `DaerDestructor`). It reads the file again when the file changes (see below).
 - **Long turns:** it cuts the audio at 25 s and transcribes each part immediately, but it publishes
@@ -32,7 +33,7 @@ written in **Rust**.
 ### Prerequisites
 
 - `libonnxruntime.so`, for Silero VAD.
-- The Nemotron 3.5 ASR model in the GGUF format (751 MB).
+- The Parakeet TDT 0.6B v3 model in the GGUF format (740 MB).
 - CMake and, for the GPU build, the CUDA toolkit: the `transcribe-cpp` crate compiles transcribe.cpp
   and ggml from the source.
 
@@ -41,16 +42,21 @@ written in **Rust**.
 The `model/` directory is not in git. Get the model one time:
 
 ```bash
-hf download handy-computer/nemotron-3.5-asr-streaming-0.6b-gguf \
-  nemotron-3.5-asr-streaming-0.6b-Q8_0.gguf \
-  --local-dir model/nemotron-3.5-asr-streaming-0.6b
+hf download handy-computer/parakeet-tdt-0.6b-v3-gguf \
+  parakeet-tdt-0.6b-v3-Q8_0.gguf \
+  --local-dir model/parakeet-tdt-0.6b-v3
 ```
 
-The service uses the **offline** path of the model (`att_context_size=[56,13]`) on each segment of
-the VAD, not the streaming path of transcribe.cpp. The offline path gives the best accuracy of the
-model, and the vocabulary operates on this path only: the streaming API ignores the terms.
+The service transcribes each segment of the VAD on the **offline** path of transcribe.cpp.
+Parakeet TDT v3 has no streaming path, and the vocabulary operates on the offline path only.
 
-The model needs a locale (`fr-FR`, `en-US`…), or `auto`. A short code such as `fr` becomes `fr-FR`.
+`STT_LANGUAGE` gives the language (`fr-FR` by default). The service adapts it to the table of the
+model: Parakeet TDT v3 takes a short code (`fr`) and refuses `fr-FR`, Nemotron 3.5 takes a locale
+(`fr-FR`). A language that the model does not have gives the detection of the model, with a
+warning. On the measured French corpora, `fr` and `auto` give the same text.
+
+The previous model, Nemotron 3.5 ASR, still operates with the same code: set `STT_MODEL_PATH` to
+its GGUF (`handy-computer/nemotron-3.5-asr-streaming-0.6b-gguf`).
 
 ### Vocabulary
 
@@ -71,8 +77,21 @@ The vocabulary is a bias on the greedy RNN-T decoder (shallow fusion, as the phr
 NeMo). Each token that continues a term that the model started gets a bonus of 3.0 logits
 (`kVocabularyBoost` in transcribe.cpp). The bonus does not apply to the first token of a term. Thus
 the model must start the word itself: the list corrects the spelling of a word that the audio
-holds, it does not add a word that the audio does not hold. Keep the list short: each term can
-change a common word that starts with the same tokens.
+holds, it does not add a word that the audio does not hold. Put only the words that the model
+writes incorrectly: a word that the model writes correctly (`Claude`, `Steam`) adds nothing.
+
+The text correction also replaces a word that resembles a term of 6 letters or more. Put `!` after
+a term that is near a common word: the exact form and the variants still correct, but the
+resemblance does not. Without `!`, `terrain` becomes `Terraria` and `berline` becomes
+`Berlin Est`:
+
+```
+Terraria!
+Berlin Est! = Berlest
+```
+
+To find these collisions, compare each term with a French dictionary: the rule is the same first
+letter and at most one change for each 4 letters of the term.
 
 At the start, the service verifies that the model supports a vocabulary. A model with no
 transducer head (CTC) stops the service with an explicit cause.
@@ -82,8 +101,8 @@ transducer head (CTC) stops the service with an explicit cause.
 | Variable | Default | Function |
 |---|---|---|
 | `NATS_URL` | `nats://localhost:4222` | The address of the NATS broker. |
-| `STT_LANGUAGE` | `fr-FR` | The transcription locale. Set `auto` for the language detection, or a locale such as `en-US`. A short code (`fr`, `en`) becomes the main locale. |
-| `STT_MODEL_PATH` | `model/nemotron-3.5-asr-streaming-0.6b/nemotron-3.5-asr-streaming-0.6b-Q8_0.gguf` | The path of the GGUF model. |
+| `STT_LANGUAGE` | `fr-FR` | The transcription language. Set `auto` for the language detection. The service adapts the value to the table of the model (`fr-FR` becomes `fr` for Parakeet). |
+| `STT_MODEL_PATH` | `model/parakeet-tdt-0.6b-v3/parakeet-tdt-0.6b-v3-Q8_0.gguf` | The path of the GGUF model. |
 | `STT_VOCABULARY_PATH` | `config/VOCABULARY.txt` | The path of the vocabulary file. |
 | `STT_LEAD_IN_MS` | `300` | The digital silence before each segment (see below). Change it to measure, not in operation. |
 | `RAW_AUDIO` | not set | Set it to `1` or `true` to publish the raw audio on `io.user.speak.raw` and to skip the transcription. |
@@ -153,7 +172,9 @@ start: the log line `STT model: parakeet (…) on backend CUDA0` gives it.
 The service adds **300 ms** of digital silence before each segment (`DEFAULT_LEAD_IN_MS` in
 `src/stt.rs`, `STT_LEAD_IN_MS` to measure a different value with no new build). Nemotron loses the
 first word when less than approximately 300 ms of audio comes before it, and the preroll of the
-VAD gives 224 ms only: `Aletheia, dit bonjour` became `dit bonjour`.
+VAD gives 224 ms only: `Aletheia, dit bonjour` became `dit bonjour`. With Parakeet, on 280 Discord
+clips that start with no silence, 0 ms gives 9.4 % WER against 9.5 % at 300 ms, but it sometimes
+cuts the attack of the first word. The value stays at 300 ms.
 
 Measured on 7 cuts of a segment that starts with this word, and 5 cuts of the single word `Bon.`:
 
@@ -188,9 +209,9 @@ See `docs/audits/io_oreilles-2026-09-07.md`, finding F1.
 
 ### Long turns of speech
 
-The measurements of this section come from Whisper, the model before Nemotron. Whisper read
+The measurements of this section come from Whisper, a previous model. Whisper read
 windows of 30 s. A segment of 95 s became 4 windows in one batch: 604 ms and
-2306 MiB, and the model lost words at each joint of the windows. With Nemotron, the cut at 25 s
+2306 MiB, and the model lost words at each joint of the windows. With Parakeet, the cut at 25 s
 stays: it limits the memory and the time of one transcription.
 
 The service thus cuts the audio at **25 s** and gives each part to the model immediately. It does not
@@ -246,9 +267,9 @@ See `docs/audits/io_oreilles-2026-09-07.md`, finding F4.
 ### Quantization
 
 The file is quantized in **Q8_0** on disk. The quantization of the file is the quantization of the
-computation: there is no compute type to select. The model card gives 7.90 % WER (FLEURS en) for
-Q8_0 against 7.97 % for F16, and 10.78 % on FLEURS fr. To use a different quantization, download
-the file and set `STT_MODEL_PATH`.
+computation: there is no compute type to select. On Nemotron, Q8_0 and F16 give the same accuracy
+on real French speech (see "Real speech"). To use a different quantization, download the file and
+set `STT_MODEL_PATH`.
 
 ### STT benchmark
 
@@ -266,6 +287,7 @@ The bench uses `src/stt.rs`, the module of the service: same model, same locale
 | `--model` | the Q8_0 GGUF | The path of the model. |
 | `--vocabulary` | `config/VOCABULARY.txt` | The vocabulary file. `''` measures with no vocabulary. |
 | `--repeats` | 3 | The number of measurements for each file. |
+| `--transcripts` | — | A TSV file. The bench writes `file<TAB>text` for each file, with the full text, for a WER calculation. |
 
 Measured on 8 French segments (27.6 s of audio) that Audio8 (`io_voix`, voice Unicorn) made from
 sentences with the names of the vocabulary, on an RTX 5070 Ti, 3 measurements for each file:
@@ -274,6 +296,15 @@ sentences with the names of the vocabulary, on an RTX 5070 Ti, 3 measurements fo
 |---|---|---|---|---|---|
 | Nemotron Q8_0, vocabulary of 4 terms | 77 ms | 81 ms | 108 ms | 0.021× | 1074 MiB |
 | Nemotron Q8_0, no vocabulary | 72 ms | 74 ms | 78 ms | 0.020× | — |
+
+A campaign on the 81 Gold clips of "Real speech" (617 s of real Discord speech, segments of 1 to
+21 s), 3 measurements for each file, the default vocabulary, the two models one after the other.
+The VRAM is the peak of the bench process:
+
+| Configuration | Median | p90 | Max | Real-time factor | VRAM |
+|---|---|---|---|---|---|
+| Parakeet TDT v3 Q8_0 | 78 ms | 151 ms | 219 ms | 0.012× | 1160 MiB |
+| Nemotron 3.5 Q8_0 | 201 ms | 427 ms | 1025 ms | 0.032× | 1170 MiB |
 
 A second campaign, with Discord at 200 % of the CPU, gives 117 to 135 ms as the median: the greedy
 RNN-T decoder runs a loop of small steps, and the load of the CPU moves it. Compare only inside one
@@ -292,6 +323,41 @@ On this corpus, the vocabulary and its text correction change the names as follo
 `DaerDestructor` needs its variants (`DaerDestructor = Daer Tortura, Ader et Teftora`): with them,
 the 8 segments give the 8 names correctly. The voice is synthetic. Read the `Transcribed` lines of
 the log with a real voice to find the real variants.
+
+#### Real speech: quantization, model and vocabulary (2026-12-16)
+
+Measured with `--transcripts` and a WER script, on three sets of French speech:
+
+- **Gold**: 81 Discord clips that a human checked, from the voice dataset of the RiPiGik project.
+- **Tier A**: 199 Discord clips of the same dataset where Whisper and Parakeet (NeMo) agree.
+- **FLEURS**: the 289 clips of the `fr_fr` dev split of FLEURS (read speech).
+
+The references of Gold and Tier A come from Whisper and Parakeet, thus they favor these models.
+FLEURS is independent. The WER ignores the fillers (`euh`, `hein`) and the repeated words, because
+Nemotron writes them and the references do not. No vocabulary in the first table.
+
+| Model | Gold | Tier A | FLEURS fr | Empty texts (Gold + Tier A) |
+|---|---|---|---|---|
+| Nemotron 3.5 Q8_0 | 29.7 % | 23.2 % | 9.3 % | 16 of 280 |
+| Nemotron 3.5 F16 | 29.5 % | 24.1 % | 9.4 % | — |
+| Parakeet TDT 0.6B v3 Q8_0 | 9.8 % | 2.7 % | 5.0 % | 0 of 280 |
+
+The Q8_0 quantization does not decrease the accuracy: F16 is better on one set and worse on two.
+Nemotron gives an empty text for some clips of 1 to 8 s. A different silence before the segment
+changes which clips are empty, and a gain to -20 dBFS does not repair them. Parakeet TDT v3 runs
+with the same code: the service is now on Parakeet.
+
+The vocabulary of `config/VOCABULARY.txt` (27 terms), against no vocabulary:
+
+| Model | Names, 23 real clips | Names, 36 synthetic clips | WER Gold | WER FLEURS |
+|---|---|---|---|---|
+| Nemotron 3.5 Q8_0 | 17 → 21 | 11 → 14 | 29.7 → 29.7 % | 9.28 → 9.29 % |
+| Parakeet TDT v3 Q8_0 | 20 → 22 | 10 → 19 | 9.8 → 9.5 % | 4.95 → 4.95 % |
+
+The synthetic clips come from Kokoro (`ff_siwis`), which does not say the foreign names
+correctly: use them as a trend only. With Parakeet, the vocabulary changes no FLEURS text. With
+Nemotron, it changes 10 FLEURS texts and some words that are not terms (`gifs` becomes `Jifs`):
+the boost of Nemotron also operates outside the terms.
 
 #### Previous model: Whisper (CTranslate2)
 
@@ -325,7 +391,7 @@ median on the CPU (OpenBLAS, 16 threads), which is 4.64 times the real time. The
 for a conversation.
 
 Whisper filled each segment to a window of 30 s. Thus the length of the segment had almost no effect
-on the cost. Nemotron encodes the real length of the segment.
+on the cost. Parakeet encodes the real length of the segment.
 
 These times are not in the 300 ms end-to-end budget. `io.user.speak` is an ingress point of the
 benchmark graph, thus the budget starts after the transcription. The VAD adds 600 ms of silence

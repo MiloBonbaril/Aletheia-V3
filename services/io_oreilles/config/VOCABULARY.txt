@@ -1,5 +1,6 @@
 # Mots que le STT doit reconnaître : un terme par ligne. Un terme peut avoir plusieurs mots.
 # `#` ouvre un commentaire. io_oreilles relit ce fichier quand il change : pas de redémarrage.
+# L'ordre est la priorité : les noms les plus importants d'abord.
 #
 # Après `=`, des variantes séparées par des virgules : ce que le modèle écrit à la place du
 # terme. Le texte transcrit les remplace par le terme. Lisez les lignes `Transcribed` du log
@@ -8,7 +9,44 @@
 #
 # Un terme de 6 lettres ou plus se corrige aussi seul quand le texte lui ressemble assez
 # (« Alethea » donne « Aletheia »). Un terme plus court se corrige par ses variantes seules.
+# Un `!` après le terme coupe cette ressemblance : mettez-le quand le terme est proche d'un mot
+# courant (sans `!`, « terrain » devient « Terraria » et « berline » devient « Berlin Est »).
+#
+# Ne mettez pas un mot que le modèle écrit déjà bien (Claude, Steam, dataset) : il n'apporte
+# rien et il peut absorber un mot proche. Chaque nouveau terme se mesure avec `bench_stt`
+# (README, « Vocabulary »).
+
+# Aletheia et son créateur
 Aletheia
 Milo = Milot
-Beyou
-DaerDestructor
+Jax le Zetox
+
+# Les amis du serveur (config/PERSONA.md du lobe_frontal)
+Beyou = Béou
+Théo
+Taiko
+Ewyty
+Vegeta!
+Flachi! = Flashy
+Kakarotiserie
+Aleeree
+DaerDestructor = Ader et Teftora, Daer Tortura
+
+# Le serveur et les plateformes
+Berlin Est! = Berlest
+Discord!
+Twitch
+VTubeuse
+Neuro-sama
+Hololive = Olo Live
+peponotes
+ChatGPT
+GitHub
+
+# Les jeux et les séries dont la bande parle
+Terraria!
+Noita
+Overwatch
+League of Legends
+Dragon Ball
+Uma Musume

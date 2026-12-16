@@ -90,12 +90,13 @@ The services are in `services/<name>`. Their names come from a brain metaphor.
   boredom gauge that starts a proactive interaction (`limbic.proactive.trigger`) behind a presence
   gate and a time gate. It asks the lobe_frontal for the subject.
 - **io_oreilles** (Rust) — STT: microphone capture → Silero VAD → transcribe.cpp (ggml) and
-  Nemotron 3.5 ASR Streaming 0.6B → `io.user.speak`. The model is the GGUF in Q8_0
-  (`model/nemotron-3.5-asr-streaming-0.6b/`). The service calls the offline path of the model on
-  each VAD segment, because the vocabulary operates on this path only. The default locale is
-  `fr-FR`. `config/VOCABULARY.txt` holds the words that the model must recognize (one term on each
-  line). The service reads it again when it changes, and the `Config` tab of `services/terminal`
-  edits it. With `--discord`, it processes the per-speaker PCM audio from `io_discord` instead
+  Parakeet TDT 0.6B v3 → `io.user.speak`. The model is the GGUF in Q8_0
+  (`model/parakeet-tdt-0.6b-v3/`). It replaced Nemotron 3.5 ASR: on real Discord speech, it gives
+  a third of the errors (see the README of the service). The service transcribes each VAD segment
+  on the offline path. The default language is `fr-FR`, and the service adapts it to the table of
+  the model (`fr` for Parakeet). `config/VOCABULARY.txt` holds the words that the model must
+  recognize (one term on each line, `!` after a term that is near a common word). The service
+  reads it again when it changes, and the `Config` tab of `services/terminal` edits it. With `--discord`, it processes the per-speaker PCM audio from `io_discord` instead
   of the local microphone, with one VAD pipeline for each speaker. A speaker with no frame for 1 s
   has left: the service closes the open turn of that speaker and publishes it. The GPU build
   (`--features cuda`) is necessary for real-time speech.

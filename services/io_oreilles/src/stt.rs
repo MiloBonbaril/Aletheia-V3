@@ -1,22 +1,25 @@
-//! Le moteur STT : Nemotron 3.5 ASR (GGUF) par transcribe.cpp.
+//! Le moteur STT : Parakeet TDT 0.6B v3 (GGUF) par transcribe.cpp.
 //!
-//! Le service garde sa découpe par segment (Silero puis `VadSegmenter`) et appelle le chemin
-//! **hors-ligne** du modèle sur chaque segment. Deux raisons :
-//! - le vocabulaire du décodeur (phrase boosting) n'existe que sur ce chemin. L'API de
-//!   streaming de transcribe.cpp ignore les termes avec un avertissement (parakeet/model.cpp) ;
-//! - le chemin hors-ligne (`att_context_size=[56,13]`) donne la meilleure précision du modèle.
+//! Le service garde sa découpe par segment (Silero puis `VadSegmenter`) et transcrit chaque
+//! segment hors-ligne : Parakeet TDT v3 n'a pas de chemin de streaming, et le vocabulaire du
+//! décodeur (phrase boosting) n'existe que hors-ligne.
+//!
+//! Pourquoi Parakeet et pas Nemotron 3.5 ASR (le modèle précédent) : sur de la vraie voix
+//! Discord, Nemotron fait trois fois plus d'erreurs, rend un texte vide pour certains segments,
+//! et son vocabulaire change aussi des mots hors des termes. Mesures : README, « Real speech ».
+//! Le même code charge encore Nemotron (`STT_MODEL_PATH`) : la langue suit la table du modèle.
 //!
 //! La liste de mots et sa correction du texte sont dans `vocabulary.rs`.
 
 use anyhow::{Context, Result};
 use std::path::Path;
-use tracing::info;
+use tracing::{info, warn};
 use transcribe_cpp::{Feature, Model, RunOptions, Session, TimestampKind};
 
 use crate::vocabulary::Vocabulary;
 
 pub const DEFAULT_MODEL_PATH: &str =
-    "model/nemotron-3.5-asr-streaming-0.6b/nemotron-3.5-asr-streaming-0.6b-Q8_0.gguf";
+    "model/parakeet-tdt-0.6b-v3/parakeet-tdt-0.6b-v3-Q8_0.gguf";
 pub const DEFAULT_VOCABULARY_PATH: &str = "config/VOCABULARY.txt";
 
 /// Silence numérique ajouté devant chaque segment (`STT_LEAD_IN_MS` le change sans recompiler).
@@ -34,15 +37,19 @@ pub const DEFAULT_VOCABULARY_PATH: &str = "config/VOCABULARY.txt";
 ///
 /// Un long silence fait perdre un mot court isolé au décodeur. 300 ms est le compromis.
 /// Le corpus est synthétique (TTS) et petit : remesurer sur de la vraie voix avec `bench_stt`.
+///
+/// Parakeet TDT v3, mesuré sur 280 clips Discord qui commencent sans silence : 0 ms donne
+/// 9,4 % de WER contre 9,5 % à 300 ms, mais il coupe parfois l'attaque du premier mot
+/// (« aphrodisiaque » devient « frodisiaque »). Les segments du service ont déjà 224 ms de
+/// pré-roll : 300 ms reste la valeur sûre.
 /// ponytail: du silence ici, pas un pré-roll plus long. Le pré-roll porte l'attaque du mot,
 /// ce silence ne sert que le modèle, et il ne compte pas dans les seuils du VAD.
 const DEFAULT_LEAD_IN_MS: usize = 300;
 
-/// La langue passée au modèle. Nemotron 3.5 attend une locale (`fr-FR`, `en-US`…), ou `auto`
-/// pour sa détection. Le français par défaut : Aletheia parle français avec un public français.
-/// `STT_LANGUAGE=auto` rend la détection, `STT_LANGUAGE=en-US` force l'anglais.
-/// Un code court (`fr`, `en`) reste accepté pour les anciens `.env` : on le traduit vers la
-/// locale principale, parce que le modèle refuse un code qu'il n'a pas dans sa table.
+/// La langue demandée par `STT_LANGUAGE`. Le français par défaut : Aletheia parle français
+/// avec un public français. `STT_LANGUAGE=auto` rend la détection au modèle.
+/// Un code court (`fr`, `en`) devient la locale principale (`fr-FR`) ; `pick_language` adapte
+/// ensuite la demande à la table du modèle chargé (`fr` pour Parakeet TDT v3).
 pub fn resolve_language(env: Option<&str>) -> Option<String> {
     match env.map(str::trim) {
         Some("auto") => None,
@@ -57,6 +64,26 @@ pub fn resolve_language(env: Option<&str>) -> Option<String> {
         }),
         _ => Some("fr-FR".to_string()),
     }
+}
+
+/// La langue que le modèle accepte pour la demande. Chaque famille a sa propre table :
+/// Nemotron 3.5 attend une locale (`fr-FR`), Parakeet TDT v3 un code court (`fr`) et refuse
+/// `fr-FR` (« unsupported language »). La demande passe telle quelle si la table la contient,
+/// sinon par sa langue principale (`fr-FR` → `fr`, `fr` → `fr-FR`). Sans correspondance, le
+/// modèle détecte la langue lui-même, avec un avertissement. Une table vide laisse passer la
+/// demande : le modèle juge.
+pub fn pick_language(requested: Option<&str>, supported: &[String]) -> Option<String> {
+    let requested = requested?;
+    if supported.is_empty() || supported.iter().any(|l| l == requested) {
+        return Some(requested.to_string());
+    }
+    let primary = |code: &str| code.split(['-', '_']).next().unwrap_or(code).to_ascii_lowercase();
+    let wanted = primary(requested);
+    if let Some(l) = supported.iter().find(|l| primary(l) == wanted) {
+        return Some(l.clone());
+    }
+    warn!("The STT model does not support the language {requested}: it detects the language itself.");
+    None
 }
 
 /// Le modèle chargé et sa session. Une seule session : le service transcrit un segment à la
@@ -84,6 +111,8 @@ impl Stt {
             "the model {} does not support a vocabulary (phrase boosting): use a transducer model",
             model_path.display()
         );
+        let supported = model.capabilities().map(|c| c.languages).unwrap_or_default();
+        let language = pick_language(language.as_deref(), &supported);
         let session = model.session().context("Failed to open an STT session")?;
         let options = RunOptions {
             language,
@@ -123,6 +152,22 @@ mod tests {
     fn french_is_the_default_language() {
         assert_eq!(resolve_language(None).as_deref(), Some("fr-FR"));
         assert_eq!(resolve_language(Some("")).as_deref(), Some("fr-FR"));
+    }
+
+    fn langs(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn the_language_follows_the_table_of_the_model() {
+        let parakeet = langs(&["en", "fr", "de"]);
+        let nemotron = langs(&["en-US", "fr-FR", "fr-CA"]);
+        assert_eq!(pick_language(Some("fr-FR"), &parakeet).as_deref(), Some("fr"));
+        assert_eq!(pick_language(Some("fr"), &nemotron).as_deref(), Some("fr-FR"));
+        assert_eq!(pick_language(Some("fr-CA"), &nemotron).as_deref(), Some("fr-CA"));
+        assert_eq!(pick_language(Some("ja-JP"), &parakeet), None);
+        assert_eq!(pick_language(None, &parakeet), None);
+        assert_eq!(pick_language(Some("fr-FR"), &[]).as_deref(), Some("fr-FR"));
     }
 
     #[test]

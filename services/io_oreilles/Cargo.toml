@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-# STT : Nemotron 3.5 ASR (GGUF) par transcribe.cpp, bâti sur ggml. Le crate compile la
+# STT : Parakeet TDT 0.6B v3 (GGUF) par transcribe.cpp, bâti sur ggml. Le crate compile la
 # bibliothèque C++ depuis les sources (CMake) et la lie en statique.
 # GPU : `cargo build --release --features cuda`. Voir README.
 transcribe-cpp = { version = "0.6.0", default-features = false }

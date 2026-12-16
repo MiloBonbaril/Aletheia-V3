@@ -63,6 +63,12 @@ fn main() -> Result<()> {
     let vocabulary = arg("--vocabulary").unwrap_or_else(|| stt::DEFAULT_VOCABULARY_PATH.to_string());
     // Même résolution que le service : le bench doit mesurer ce que la production vit.
     let language = stt::resolve_language(std::env::var("STT_LANGUAGE").ok().as_deref());
+    // `--transcripts out.tsv` écrit `fichier<TAB>texte` pour chaque segment : le texte entier,
+    // pour un calcul de WER hors du bench (la console coupe à 80 caractères).
+    let mut transcripts = match arg("--transcripts") {
+        Some(p) => Some(std::fs::File::create(&p).with_context(|| format!("cannot create {p}"))?),
+        None => None,
+    };
 
     let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)?
         .flatten()
@@ -112,6 +118,10 @@ fn main() -> Result<()> {
         total_audio_s += audio_s;
 
         let name = file.file_name().unwrap_or_default().to_string_lossy();
+        if let Some(out) = transcripts.as_mut() {
+            use std::io::Write;
+            writeln!(out, "{name}\t{}", text.replace(['\t', '\n'], " "))?;
+        }
         println!(
             "{name:<22} audio={audio_s:>5.1}s  médiane={median:>7.1}ms  rtf={:>5.3}x  {}",
             median / 1000.0 / audio_s,

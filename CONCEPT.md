@@ -74,8 +74,8 @@ server, for the cost, the privacy and the control of the model.
 
 ### 🎙️ E. The sensory and motor services (I/O)
 
-- **Ears (STT):** the pipeline is: audio capture → **Silero VAD** → **transcribe.cpp and Nemotron 3.5
-  ASR (Q8_0)**, on the GPU. It
+- **Ears (STT):** the pipeline is: audio capture → **Silero VAD** → **transcribe.cpp and Parakeet TDT
+  0.6B v3 (Q8_0)**, on the GPU. It
   creates `io.user.speak` events. It processes the local microphone, and also each speaker of a
   Discord voice channel.
 - **Keyboard (text I/O):** a direct text input service. It creates `io.user.msg.text` events.

@@ -17,7 +17,11 @@
 //! # commentaire
 //! Aletheia                      # un terme seul
 //! DaerDestructor = Ader et Teftora, Daer Tortura   # le terme et ses variantes entendues
+//! Terraria!                     # forme exacte et variantes seules : pas de correction approchée
 //! ```
+//!
+//! Le `!` sert aux termes proches d'un mot courant : sans lui, « terrain » deviendrait
+//! « Terraria » et « berline » deviendrait « Berlin Est ».
 
 use std::path::PathBuf;
 use std::time::SystemTime;
@@ -36,6 +40,9 @@ const MAX_WINDOW_WORDS: usize = 4;
 pub struct Entry {
     pub term: String,
     pub variants: Vec<String>,
+    /// Faux avec `!` après le terme : la forme exacte et les variantes corrigent, la
+    /// ressemblance ne corrige pas.
+    pub fuzzy: bool,
 }
 
 /// Lit le fichier : un terme par ligne, `=` puis des variantes séparées par des virgules,
@@ -49,11 +56,16 @@ pub fn parse(text: &str) -> Vec<Entry> {
             Some((t, v)) => (t.trim(), v.split(',').map(str::trim).filter(|v| !v.is_empty()).collect()),
             None => (line.trim(), Vec::new()),
         };
+        let (term, fuzzy) = match term.strip_suffix('!') {
+            Some(t) => (t.trim_end(), false),
+            None => (term, true),
+        };
         if term.is_empty() {
             continue;
         }
         match entries.iter_mut().find(|e| e.term == term) {
             Some(e) => {
+                e.fuzzy &= fuzzy;
                 for v in variants {
                     if !e.variants.iter().any(|x| x == v) {
                         e.variants.push(v.to_string());
@@ -63,6 +75,7 @@ pub fn parse(text: &str) -> Vec<Entry> {
             None => entries.push(Entry {
                 term: term.to_string(),
                 variants: variants.into_iter().map(String::from).collect(),
+                fuzzy,
             }),
         }
     }
@@ -115,6 +128,7 @@ struct Matcher {
     term: String,
     term_key: Vec<char>,
     variant_keys: Vec<String>,
+    fuzzy: bool,
 }
 
 impl Matcher {
@@ -129,7 +143,7 @@ impl Matcher {
             return Some(0);
         }
         let n = self.term_key.len();
-        if n < FUZZY_MIN_LEN {
+        if !self.fuzzy || n < FUZZY_MIN_LEN {
             return None;
         }
         let w: Vec<char> = window_key.chars().collect();
@@ -224,6 +238,7 @@ impl Vocabulary {
                 term_key: key(&e.term).chars().collect(),
                 variant_keys: e.variants.iter().map(|v| key(v)).filter(|k| !k.is_empty()).collect(),
                 term: e.term,
+                fuzzy: e.fuzzy,
             })
             .filter(|m| !m.term_key.is_empty())
             .collect();
@@ -280,7 +295,24 @@ mod tests {
         let entries = parse("DaerDestructor = Ader et Teftora, Daer Tortura\nNexus V\nDaerDestructor = Dare\n");
         assert_eq!(entries[0].term, "DaerDestructor");
         assert_eq!(entries[0].variants, ["Ader et Teftora", "Daer Tortura", "Dare"]);
-        assert_eq!(entries[1], Entry { term: "Nexus V".into(), variants: vec![] });
+        assert_eq!(entries[1], Entry { term: "Nexus V".into(), variants: vec![], fuzzy: true });
+    }
+
+    #[test]
+    fn a_bang_keeps_the_term_for_the_decoder_and_stops_the_resemblance() {
+        let entries = parse("Terraria! = Teraria\nBerlin Est !\n");
+        assert_eq!(entries[0], Entry { term: "Terraria".into(), variants: vec!["Teraria".into()], fuzzy: false });
+        assert_eq!(entries[1].term, "Berlin Est");
+        let v = vocab("Terraria! = Teraria\nBerlin Est!\n");
+        assert_eq!(v.terms, ["Terraria", "Berlin Est"]);
+        // Sans le `!`, ces deux mots courants deviennent le terme (mesuré sur un dictionnaire).
+        assert_eq!(v.correct("un terrain de foot"), "un terrain de foot");
+        assert_eq!(v.correct("une berline noire"), "une berline noire");
+        // La forme exacte et la variante corrigent encore.
+        assert_eq!(v.correct("on lance teraria"), "on lance Terraria");
+        assert_eq!(v.correct("sur berlin est ce soir"), "sur Berlin Est ce soir");
+        let loose = vocab("Terraria\n");
+        assert_eq!(loose.correct("un terrain de foot"), "un Terraria de foot");
     }
 
     #[test]
