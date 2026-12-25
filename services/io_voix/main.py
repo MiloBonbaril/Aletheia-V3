@@ -9,7 +9,7 @@ import nats
 import numpy as np
 import sounddevice as sd
 
-from audio import AudioChunk, EMPTY, encode_wav_b64, queue_fragment
+from audio import AudioChunk, EMPTY, chunk_messages, encode_wav_b64, queue_fragment
 from engine import build_engine, stream_fragment, warmup
 
 # ================= Configuration =================
@@ -109,22 +109,55 @@ async def main():
         None, native_audio_player_worker, loop, nc, engine.sample_rate
     )
 
-    # Tâches d'encodage/publication en arrière-plan : gardées en vie ici pour éviter
-    # qu'asyncio ne les garbage-collecte en cours de route (piège classique de
-    # create_task sans référence conservée).
-    background_tasks: set[asyncio.Task] = set()
+    # WAV de chaque fragment entier. Une file et une seule tâche : un dernier fragment vide
+    # (encodage instantané) ne double pas le WAV du fragment précédent, et ni la synthèse ni
+    # les tranches n'attendent l'encodage.
+    wav_queue: asyncio.Queue[tuple] = asyncio.Queue()
 
-    async def encode_and_publish_audio(samples, sequence, text, is_last, correlation_id):
-        try:
-            audio_b64 = await loop.run_in_executor(
-                None, encode_wav_b64, samples, engine.sample_rate
-            )
-            await nc.publish("io.voice.speak.audio", json.dumps({
-                "sequence": sequence, "audio": audio_b64, "format": "wav", "is_last": is_last,
-                "text": text, "correlation_id": correlation_id,
-            }).encode())
-        except Exception as e:
-            print(f"⚠️ Échec de publication audio : {e}")
+    async def publish_wavs():
+        while True:
+            samples, sequence, text, is_last, correlation_id = await wav_queue.get()
+            try:
+                audio_b64 = await loop.run_in_executor(
+                    None, encode_wav_b64, samples, engine.sample_rate
+                )
+                await nc.publish("io.voice.speak.audio", json.dumps({
+                    "sequence": sequence, "audio": audio_b64, "format": "wav", "is_last": is_last,
+                    "text": text, "correlation_id": correlation_id,
+                }).encode())
+            except Exception as e:
+                print(f"⚠️ Échec de publication audio : {e}")
+
+    # Tranches PCM pour io_discord, qui joue dès la première. Une file et une seule tâche
+    # de publication : l'ordre des tranches et des fragments est celui de la mise en file.
+    chunk_queue: asyncio.Queue[dict] = asyncio.Queue()
+
+    async def publish_chunks():
+        while True:
+            payload = await chunk_queue.get()
+            try:
+                await nc.publish("io.voice.speak.chunk", json.dumps(payload).encode())
+            except Exception as e:
+                print(f"⚠️ Échec de publication d'une tranche : {e}")
+
+    # Références gardées : asyncio peut détruire une tâche que rien ne référence.
+    publishers = [asyncio.create_task(publish_chunks()), asyncio.create_task(publish_wavs())]
+
+    def fragment_sink():
+        """Le `put` d'un fragment : la carte son, et NATS quand io_voix est muet."""
+        if not MUTE_LOCAL_PLAYBACK:
+            return audio_sync_queue.put
+        # call_soon_threadsafe est FIFO, depuis le thread d'inférence comme depuis la boucle.
+        send = chunk_messages(
+            engine.sample_rate,
+            lambda payload: loop.call_soon_threadsafe(chunk_queue.put_nowait, payload),
+        )
+
+        def put(item):
+            audio_sync_queue.put(item)
+            send(item)
+
+        return put
 
     async def fragment_handler(msg):
         try:
@@ -139,27 +172,23 @@ async def main():
                 return
 
             def publish_audio(samples):
-                task = asyncio.create_task(
-                    encode_and_publish_audio(samples, sequence, text, is_last, correlation_id)
-                )
-                background_tasks.add(task)
-                task.add_done_callback(background_tasks.discard)
+                wav_queue.put_nowait((samples, sequence, text, is_last, correlation_id))
 
             if not text.strip():
                 if is_last:
-                    audio_sync_queue.put(AudioChunk(EMPTY, sequence, "", True, True, True, correlation_id))
+                    fragment_sink()(AudioChunk(EMPTY, sequence, "", True, True, True, correlation_id))
                     publish_audio(EMPTY)
                 return
 
             def inference_job():
                 """Pousse chaque tranche dès qu'elle est prête, sans attendre la fin.
 
-                Tourne dans le thread d'inférence ; `audio_sync_queue` est thread-safe.
+                Tourne dans le thread d'inférence ; le `put` du fragment est thread-safe.
                 """
                 try:
                     pieces = queue_fragment(
                         stream_fragment(engine, text), sequence, text, is_last,
-                        audio_sync_queue.put, correlation_id,
+                        fragment_sink(), correlation_id,
                     )
                 except Exception as e:
                     print(f"⚠️ Échec d'inférence : {e}")
@@ -168,11 +197,10 @@ async def main():
 
             samples = await loop.run_in_executor(inference_executor, inference_job)
 
-            # Le fragment entier part en un seul WAV, comme avant : le contrat
-            # `io.voice.speak.audio` reste « un message par fragment », donc io_discord
-            # et io_visage ne changent pas.
+            # Le fragment entier part aussi en un seul WAV : le contrat
+            # `io.voice.speak.audio` reste « un message par fragment » pour io_visage.
             # Une synthèse ratée sur le dernier fragment publie quand même la fin de la réponse,
-            # vide : sans elle, io_discord ne dirait jamais qu'Aletheia s'est tue.
+            # vide.
             if samples is not None or is_last:
                 publish_audio(samples if samples is not None else EMPTY)
 

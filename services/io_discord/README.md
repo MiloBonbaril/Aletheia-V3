@@ -18,11 +18,12 @@ Nexus-V. It is written in **Python**, with `discord.py`.
   audio of each speaker on `io.discord.voice.frame`, with the identity of the speaker. Start
   `io_oreilles` with `--discord` to transcribe it. The `/voice record` command stops this stream
   during the manual capture, then starts it again.
-- **Real-time voice playback:** it subscribes to `io.voice.speak.audio` and plays each synthesized
-  fragment in the voice channel that it joined. It does not use the local loudspeaker of `io_voix`.
-  If the bot is in no channel, it ignores the audio. It publishes `io.voice.speak.start` before
-  each fragment and `io.voice.speak.end` after it, also for a fragment that it cannot play. The
-  `lobe_frontal` waits for the `.end` of the last fragment before it answers the next message.
+- **Real-time voice playback:** it subscribes to `io.voice.speak.chunk` and plays the audio in the
+  voice channel that it joined, from the first chunk. Start `io_voix` with `MUTE_LOCAL_PLAYBACK`.
+  If the bot is in no channel, it ignores the audio. It publishes `io.voice.speak.start` when the
+  first audio of a fragment goes to the player and `io.voice.speak.end` when the last audio goes,
+  also for a fragment that it cannot play. The `lobe_frontal` waits for the `.end` of the last
+  fragment before it answers the next message.
 - **Bets:** the `/bets` command group, for the bets between the members of the guild. This function
   is independent of the AI. It keeps its data in `data/bets.json`.
 
@@ -46,7 +47,7 @@ The `/reloadcogs` and `/reloadcog <name>` commands load the cogs again during op
 
 - Python 3.12 or higher.
 - `ffmpeg` on the PATH. The `/voice record` command uses it to make the mp3 file. The voice playback
-  uses it to decode and resample the audio from `io_voix`.
+  does not use it.
 - A NATS server on `localhost:4222`.
 
 ```bash
@@ -80,6 +81,18 @@ end-to-end encryption. Thus the versions in `requirements.txt` are necessary:
 The bot writes the voice diagnostic records to `discord_voice.log`. This file is how the 4017 failure
 was found. Read it first if a voice connection fails.
 
+## 🔈 Voice playback path
+
+`SpeechStream` (`voice.py`) receives the chunks and gives 20 ms frames to the discord.py player. It
+does not start a process.
+
+- A polyphase filter changes 44.1 kHz mono to 48 kHz stereo. It keeps its history between two
+  chunks, thus the joint between two chunks has no click. The level is -3 dB, as with `ffmpeg`.
+- One stream serves a full answer, thus there is no gap between two fragments.
+- When the next chunk is late, the stream gives silence.
+- The stream stops 2 s after a fragment if the next one does not come. It drops a fragment that
+  gets no chunk for 10 s. In all cases, it publishes the missing `.end`.
+
 ## 🧪 Tests
 
 ```bash
@@ -92,4 +105,4 @@ The tests cover the voice cog, the audio bridge and the presence cog.
 
 - **Publishes on:** `io.user.msg.text`, `io.presence.discord_voice`, `io.discord.voice.frame`,
   `io.voice.speak.start`, `io.voice.speak.end`
-- **Subscribes to:** `lobe.fragment_stream`, `io.voice.speak.audio`
+- **Subscribes to:** `lobe.fragment_stream`, `io.voice.speak.chunk`

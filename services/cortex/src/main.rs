@@ -55,6 +55,14 @@ struct UserMsgPayload {
     channel: Option<String>,
 }
 
+/// `io.user.speak` et `io.user.speak.draft` ont la même forme.
+#[derive(Deserialize, Debug)]
+struct TranscriptPayload {
+    text: String,
+    #[serde(default)]
+    speaker: Option<String>,
+}
+
 #[derive(Deserialize, Debug)]
 struct ProactiveTriggerPayload {
     prompt: String,
@@ -101,6 +109,24 @@ fn transcript_prompt_text(speaker: &Option<String>, text: &str) -> String {
         Some(name) => format!("{name}: {text}"),
         None => text.to_string(),
     }
+}
+
+/// L'événement d'une transcription, provisoire (`draft`) ou finale ; `None` si le texte est vide.
+/// Les deux passent par ici : le lobe_frontal n'adopte un brouillon que si le final a le même
+/// prompt.
+fn transcript_event(payload: &TranscriptPayload, draft: bool) -> Option<EventPayload> {
+    if payload.text.trim().is_empty() {
+        return None;
+    }
+    Some(EventPayload::PromptInbound {
+        text: transcript_prompt_text(&payload.speaker, &payload.text),
+        images: vec![],
+        audio: None,
+        source: None,
+        channel: "voice".to_string(),
+        origin: "voice",
+        draft,
+    })
 }
 
 #[cfg(test)]
@@ -150,6 +176,35 @@ mod tests {
     fn transcript_prompt_text_bare_without_speaker() {
         assert_eq!(transcript_prompt_text(&None, "salut ça va"), "salut ça va");
     }
+
+    /// (prompt, channel, origin, pas d'image ni d'audio ni de source, brouillon)
+    fn transcript_fields(speaker: Option<&str>, text: &str, draft: bool) -> (String, String, &'static str, bool, bool) {
+        let payload = TranscriptPayload { text: text.to_string(), speaker: speaker.map(str::to_string) };
+        match transcript_event(&payload, draft) {
+            Some(EventPayload::PromptInbound { text, images, audio, source, channel, origin, draft }) => {
+                (text, channel, origin, images.is_empty() && audio.is_none() && source.is_none(), draft)
+            }
+            other => panic!("PromptInbound attendu, reçu {other:?}"),
+        }
+    }
+
+    #[test]
+    fn draft_matches_final_with_and_without_speaker() {
+        for (speaker, prompt) in [(Some("Alice"), "Alice: salut ça va"), (None, "salut ça va")] {
+            let draft = transcript_fields(speaker, "salut ça va", true);
+            let last = transcript_fields(speaker, "salut ça va", false);
+            assert_eq!(draft, (prompt.to_string(), "voice".to_string(), "voice", true, true));
+            assert_eq!(last, (prompt.to_string(), "voice".to_string(), "voice", true, false));
+        }
+    }
+
+    #[test]
+    fn empty_transcript_gives_nothing() {
+        for draft in [true, false] {
+            let payload = TranscriptPayload { text: "  \n".to_string(), speaker: Some("Alice".to_string()) };
+            assert!(transcript_event(&payload, draft).is_none());
+        }
+    }
 }
 
 // --- Internal Architectural Contracts (The Blueprint) ---
@@ -164,7 +219,8 @@ pub struct EventEnvelope {
 
 #[derive(Debug, Clone)]
 pub enum EventPayload {
-    PromptInbound { text: String, images: Vec<String>, audio: Option<String>, source: Option<String>, channel: String, origin: &'static str },
+    /// `draft` : transcription provisoire (`io.user.speak.draft`). Ce n'est pas une interaction.
+    PromptInbound { text: String, images: Vec<String>, audio: Option<String>, source: Option<String>, channel: String, origin: &'static str, draft: bool },
     LobeFragment { sequence: usize, text: String, is_last: bool },
     FatalSystemError(String),
 }
@@ -234,14 +290,17 @@ async fn run_dispatcher_worker(
         let _guard = span.enter();
 
         match event.payload {
-            EventPayload::PromptInbound { text, images, audio, source, channel, origin } => {
-                info!("📥 Routing inbound prompt (length: {}, images: {}, has_audio: {}, source: {:?}, channel: {})", text.len(), images.len(), audio.is_some(), source, channel);
+            EventPayload::PromptInbound { text, images, audio, source, channel, origin, draft } => {
+                info!("📥 Routing inbound prompt (length: {}, images: {}, has_audio: {}, source: {:?}, channel: {}, draft: {})", text.len(), images.len(), audio.is_some(), source, channel, draft);
 
                 // Track session start
-                active_sessions.insert(event.session_id.clone(), SessionContext {
-                    start_time: event.timestamp_ms,
-                    total_fragments: 0,
-                });
+                if !draft {
+                    active_sessions.insert(event.session_id.clone(), SessionContext {
+                        start_time: event.timestamp_ms,
+                        total_fragments: 0,
+                    });
+                }
+                let prompt_subject = if draft { "cortex.prompt.draft" } else { "cortex.prompt" };
 
                 let corr_id = event.correlation_id.to_string();
 
@@ -268,25 +327,28 @@ async fn run_dispatcher_worker(
                 match (prompt_bytes, context_bytes) {
                     (Ok(pb), Ok(cb)) => {
                         let (r1, r2) = tokio::join!(
-                            nats.publish("cortex.prompt", pb.into()),
+                            nats.publish(prompt_subject, pb.into()),
                             nats.publish("hippocampe.context.build", cb.into())
                         );
                         if let Err(e) = r1 { error!("⚠️ Failed to emit to Lobe Frontal: {}", e); }
                         if let Err(e) = r2 { error!("⚠️ Failed to emit to Hippocampe: {}", e); }
                         info!("📤 Prompt + Context build dispatched in parallel.");
 
-                        // Signal léger : une interaction démarre, quelle que soit son origine.
-                        let interaction_msg = InteractionStartedPayload {
-                            correlation_id: event.correlation_id.to_string(),
-                            source: interaction_source_label(&source),
-                        };
-                        match serde_json::to_vec(&interaction_msg) {
-                            Ok(ib) => {
-                                if let Err(e) = nats.publish("cortex.interaction.started", ib.into()).await {
-                                    error!("⚠️ Failed to emit cortex.interaction.started: {}", e);
+                        // Un brouillon ne démarre pas d'interaction.
+                        if !draft {
+                            // Signal léger : une interaction démarre, quelle que soit son origine.
+                            let interaction_msg = InteractionStartedPayload {
+                                correlation_id: event.correlation_id.to_string(),
+                                source: interaction_source_label(&source),
+                            };
+                            match serde_json::to_vec(&interaction_msg) {
+                                Ok(ib) => {
+                                    if let Err(e) = nats.publish("cortex.interaction.started", ib.into()).await {
+                                        error!("⚠️ Failed to emit cortex.interaction.started: {}", e);
+                                    }
                                 }
+                                Err(e) => error!("⚠️ Serialization error (interaction.started): {}", e),
                             }
-                            Err(e) => error!("⚠️ Serialization error (interaction.started): {}", e),
                         }
                     }
                     (Err(e), _) | (_, Err(e)) => {
@@ -372,7 +434,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             dispatcher_io.process_envelope(
                 corr_id,
                 &session_id,
-                EventPayload::PromptInbound { text: prompt_text, images, audio: None, source: None, channel, origin: "text" }
+                EventPayload::PromptInbound { text: prompt_text, images, audio: None, source: None, channel, origin: "text", draft: false }
             ).await;
         }
     });
@@ -406,40 +468,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     source: Some(trigger_source.unwrap_or_else(|| "proactive".to_string())),
                     channel,
                     origin: "voice",
+                    draft: false,
                 }
             ).await;
         }
     });
 
-    // 5b. Ingestion Parole transcrite -> Dispatcher
-    let mut speak_subscriber = nats_client.subscribe("io.user.speak").await?;
+    // 5b. Ingestion Parole transcrite (brouillon et final) -> Dispatcher
+    // Un seul abonnement pour les deux sujets : avec deux tâches, un brouillon pourrait passer
+    // après son final. `io.user.>` est le seul joker qui couvre les deux.
+    let mut speak_subscriber = nats_client.subscribe("io.user.>").await?;
     let dispatcher_speak = dispatcher.clone();
     let _speak_handle = tokio::spawn(async move {
-        #[derive(Deserialize)]
-        struct TranscriptPayload {
-            text: String,
-            #[serde(default)]
-            speaker: Option<String>,
-        }
-
-        info!("👂 Cortex Ingress Listening on 'io.user.speak'...");
+        info!("👂 Cortex Ingress Listening on 'io.user.speak' and 'io.user.speak.draft'...");
         while let Some(msg) = speak_subscriber.next().await {
+            let draft = match msg.subject.as_str() {
+                "io.user.speak" => false,
+                "io.user.speak.draft" => true,
+                _ => continue,
+            };
             if let Ok(payload) = serde_json::from_slice::<TranscriptPayload>(&msg.payload) {
-                if payload.text.trim().is_empty() {
-                    continue;
+                if let Some(event) = transcript_event(&payload, draft) {
+                    dispatcher_speak.process_envelope(Uuid::new_v4(), "global_session", event).await;
                 }
-                dispatcher_speak.process_envelope(
-                    Uuid::new_v4(),
-                    "global_session",
-                    EventPayload::PromptInbound {
-                        text: transcript_prompt_text(&payload.speaker, &payload.text),
-                        images: vec![],
-                        audio: None,
-                        source: None,
-                        channel: "voice".to_string(),
-                        origin: "voice",
-                    }
-                ).await;
             } else {
                 warn!("⚠️ Ingression Error: Unsupported transcription format.");
             }
@@ -476,6 +527,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         source: None,
                         channel: "voice".to_string(),
                         origin: "voice",
+                        draft: false,
                     }
                 ).await;
             } else {

@@ -52,7 +52,7 @@ order.
 | Field        | Function                                                                     |
 | ------------ | ---------------------------------------------------------------------------- |
 | `name`       | The identity of the service. It must be unique.                              |
-| `group`      | The group in the sidebar of the console.                                     |
+| `group`      | The group of the service in the list of the console.                         |
 | `kind`       | `process` (a child of the daemon) or `docker` (a compose stack).             |
 | `cwd`        | The working directory, relative to the root of the repository.               |
 | `cmd`        | The command line, as a list of arguments. `{python}` gives the venv of root. |
@@ -93,10 +93,34 @@ daemon itself. `io_visage` is in the manifest, with a `cwd` in the sibling repos
 - **The logs**: a buffer of 2000 lines for each service, in memory. The buffer stays across a
   restart of the service. It disappears with the daemon. Nothing goes to the disk.
 
+The log panel follows the last line. Scroll up to stop it, and use the button to follow again. It
+filters the lines by level and by text, and it copies the lines that it shows.
+
 The log panel has a resize handle on its left edge. Drag it, or give it the focus and use the left
-and right arrow keys. A double click puts it back to 420 px. The browser keeps the width in
+and right arrow keys. A double click puts it back to 460 px. The browser keeps the width in
 `localStorage`, thus it stays across a reload. The width has a floor of 320 px and a ceiling that
-leaves 620 px to the sidebar and the main column, or the toolbar of the main column overflows.
+leaves 620 px to the main column. Below a window of 940 px, the panel covers the page.
+
+## 🎨 The interface
+
+The console uses the brand of Aletheia (`brand/GUIDELINES.md`): the logo, the four colors, Jost for
+the headings and Inter for the text. The fonts are in `web/fonts/`, thus the console operates with
+no network access.
+
+- **Themes**: light, dark, or the theme of the system, which is the default. `style.css` gives the
+  colors in two blocks of roles, one for each theme. Add a color there, never in a rule.
+- **The band at the top of `Services`** says the state of Aletheia in one sentence. It shows the
+  services of the selected profile in the start order, one cell for each service. A click on a
+  cell opens the logs.
+- **Keyboard**: `Ctrl+K` opens the command palette (tabs, services, profiles, themes), `/` goes to
+  the filter, and `Esc` closes the panel. The tab is in the address, thus a reload stays on it.
+- **Confirmation**: a command that stops many services, or that deletes a ticket, needs a second
+  click on the same button.
+- **Drafts**: a change of tab or of file keeps a text that you did not save. The browser asks
+  before it closes the page. A reload loses the draft.
+
+There is no build step. `app.js` holds the stream and the top bar, each tab has its own module, and
+`ui.js` holds the shared parts.
 
 ## 💬 The Chat tab
 

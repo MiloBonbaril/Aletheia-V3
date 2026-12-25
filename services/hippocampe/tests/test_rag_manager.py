@@ -9,6 +9,7 @@ import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+import rag_manager as rag_module  # noqa: E402
 from embedder import DOCUMENT_PREFIX, QUERY_PREFIX, _parse  # noqa: E402
 from rag_manager import CollectionMismatch, RAGManager  # noqa: E402
 
@@ -140,3 +141,50 @@ def test_parse_normalise_et_garde_lordre():
 def test_parse_refuse_un_nan():
     with pytest.raises(ValueError):
         _parse({"data": [{"index": 0, "embedding": [float("nan"), 1.0]}]}, 1)
+
+
+class FakeRemote(FakeQdrant):
+    """Remplace AsyncQdrantClient : retient les options et la fermeture."""
+
+    grpc_answers = True
+
+    def __init__(self, **options):
+        super().__init__({"c": 4})
+        self.options, self.closed = options, False
+
+    async def get_collections(self):
+        if self.options.get("prefer_grpc") and not self.grpc_answers:
+            raise ConnectionError("port gRPC fermé")
+        return await super().get_collections()
+
+    async def close(self):
+        self.closed = True
+
+
+def start_without_injected_client(monkeypatch, grpc_answers):
+    created = []
+
+    def factory(**options):
+        remote = FakeRemote(**options)
+        remote.grpc_answers = grpc_answers
+        created.append(remote)
+        return remote
+
+    monkeypatch.setattr(rag_module, "AsyncQdrantClient", factory)
+    m = RAGManager(encoder=FakeEncoder(), collection="c", dim=4)
+    run(m.start(retries=1, delay=0))
+    return m, created
+
+
+def test_start_passe_en_grpc_quand_le_port_repond(monkeypatch):
+    m, (rest, grpc_client) = start_without_injected_client(monkeypatch, grpc_answers=True)
+    assert m.client is grpc_client
+    assert grpc_client.options["prefer_grpc"] is True
+    assert grpc_client.options["grpc_port"] == rag_module.QDRANT_GRPC_PORT
+    assert rest.closed and not grpc_client.closed
+
+
+def test_start_garde_rest_quand_le_port_grpc_ne_repond_pas(monkeypatch):
+    m, (rest, grpc_client) = start_without_injected_client(monkeypatch, grpc_answers=False)
+    assert m.client is rest
+    assert grpc_client.closed and not rest.closed

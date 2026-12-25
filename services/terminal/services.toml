@@ -285,8 +285,10 @@ log_file = "lobe_frontal.log"
 depends_on = ["nats", "llama-server", "hippocampe"]
 note = "Textual TUI. The console reads the log file, not the screen."
 
-# The encoder of the RAG memory. On the CPU (-ngl 0): no VRAM, and no float16 path,
-# which gives NaN with this model. See docs/adr/0008-embeddinggemma-2-par-llama-server.md.
+# The encoder of the RAG memory, on the GPU (-ngl all): approximately 4 ms for one query, against
+# 15 to 30 ms on the CPU, with 734 MiB of VRAM. "-ngl 0" was not a pure CPU path: it already held
+# 646 MiB of VRAM and ran the long inputs on CUDA. The float16 risk of this model was measured:
+# no NaN. See docs/adr/0008-embeddinggemma-2-par-llama-server.md (amendment of 2026-12-25).
 [[service]]
 name = "llama-server-embed"
 group = "Cognition"
@@ -294,13 +296,13 @@ kind = "process"
 cwd = "."
 depends_on = []
 ready_tcp = "127.0.0.1:8082"
-note = "EmbeddingGemma 2 Q8_0 on the CPU, port 8082: the embeddings of the hippocampe only."
+note = "EmbeddingGemma 2 Q8_0 on the GPU, port 8082: the embeddings of the hippocampe only."
 cmd = [
   "/home/milo/.local/bin/llama-server",
   "-m", "/mnt/forge/ai/models/EmbeddingGemma-2/embeddinggemma-2-Q8_0.gguf",
   "--embedding",
   "--pooling", "mean",
-  "-ngl", "0",
+  "-ngl", "all",
   "-c", "2048",
   "-b", "2048",
   "-ub", "2048",

@@ -31,12 +31,14 @@ completed_transactions = []
 seen_correlation_ids = set()
 
 
-def match_transaction(active: dict, payload, seen: set):
+def match_transaction(active: dict, payload, seen: set, may_bind: bool = True):
     """Finds the transaction of a non-ingress event.
 
-    The ingress topics carry no correlation_id: the cortex makes it. Thus the first event that
-    carries a new correlation_id (cortex.prompt) binds it to the oldest transaction that has none,
-    because the cortex dispatches in the order of arrival. After that, the correlation_id alone
+    The ingress topics carry no correlation_id: the cortex makes it. Thus a cortex.prompt that
+    carries a new correlation_id binds it to the oldest transaction that has none, because the
+    cortex dispatches in the order of arrival. An other event with a new correlation_id (the
+    context.ready of a draft or of a cache warm-up) binds nothing: `may_bind` is False for it,
+    unless the graph has no cortex.prompt topic. After that, the correlation_id alone
     finds the transaction: two requests that overlap (two Discord speakers) no longer mix.
     An event with no correlation_id goes to the newest transaction, as before.
     """
@@ -48,7 +50,7 @@ def match_transaction(active: dict, payload, seen: set):
     for tx in active.values():
         if tx.get("correlation_id") == corr:
             return tx
-    if corr in seen:
+    if corr in seen or not may_bind:
         return None
     for tx in active.values():
         if not tx.get("correlation_id"):
@@ -399,7 +401,8 @@ async def main():
                 active_transactions[tx_id] = current_tx
                 console.print(f"\n[bold cyan]🚀 [NOUVEAU FLUX DÉTECTÉ] sur {topic}[/bold cyan]")
             else:
-                current_tx = match_transaction(active_transactions, payload, seen_correlation_ids)
+                may_bind = topic == "cortex.prompt" or "cortex.prompt" not in graph.topics
+                current_tx = match_transaction(active_transactions, payload, seen_correlation_ids, may_bind)
             
             if current_tx:
                 # Find step matching this event

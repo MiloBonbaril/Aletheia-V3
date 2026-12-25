@@ -22,6 +22,8 @@ written in **Rust**.
   It also publishes `io.user.voice.activity`: `speaking: true` when a turn holds 8 frames of
   speech, and `speaking: false` after the `io.user.speak` of that turn. The `lobe_frontal` uses it
   to wait for the free floor.
+- **Draft transcription:** early in a pause, it publishes the text of the turn so far on
+  `io.user.speak.draft`. The pipeline can then prepare the answer before the turn ends (see below).
 - **Discord mode:** with the `--discord` flag, it processes the audio of a Discord voice channel. It
   runs an independent VAD pipeline for each speaker. Thus a person who stops to speak does not cut
   the sentence of a different person. The events carry the name of the speaker. When no frame
@@ -104,6 +106,7 @@ transducer head (CTC) stops the service with an explicit cause.
 | `STT_LANGUAGE` | `fr-FR` | The transcription language. Set `auto` for the language detection. The service adapts the value to the table of the model (`fr-FR` becomes `fr` for Parakeet). |
 | `STT_MODEL_PATH` | `model/parakeet-tdt-0.6b-v3/parakeet-tdt-0.6b-v3-Q8_0.gguf` | The path of the GGUF model. |
 | `STT_VOCABULARY_PATH` | `config/VOCABULARY.txt` | The path of the vocabulary file. |
+| `STT_DRAFT_SILENCE_MS` | `192` | The length of the pause that gives a draft transcription (see "Draft transcription"). `0` disables the drafts. |
 | `STT_LEAD_IN_MS` | `300` | The digital silence before each segment (see below). Change it to measure, not in operation. |
 | `RAW_AUDIO` | not set | Set it to `1` or `true` to publish the raw audio on `io.user.speak.raw` and to skip the transcription. |
 | `ORT_DYLIB_PATH` | found automatically | The path of `libonnxruntime.so`. The service asks the `onnxruntime` package of `$VIRTUAL_ENV`, then of the `venv/` of the repository, then of `python3`. Without the library, Silero VAD blocks at the first frame, and the service hears nothing. |
@@ -243,6 +246,49 @@ The limits are `MAX_CHUNK_SAMPLES`, `MIN_CHUNK_SAMPLES` and `HARD_CUT_OVERLAP_SA
 `src/segmenter.rs`.
 
 See `docs/audits/io_oreilles-2026-09-07.md`, finding F2.
+
+### Draft transcription
+
+A turn ends after 21 silent frames of the VAD (672 ms). The service uses this time. After
+`STT_DRAFT_SILENCE_MS` of silence (192 ms, 6 frames), it transcribes a copy of the turn and
+publishes the text on `io.user.speak.draft`.
+
+The service adds digital silence (zeros) to the copy until its silence tail is 21 frames long, as
+in a final segment. If no speech follows, the draft and the final segment have the same length.
+The final segment does not get these zeros.
+
+The zeros make the draft text equal to the final text more often. Measured on 144 clips of real
+speech with a real tail of 672 ms or more (2026-12-25). "Normalized" ignores the punctuation and
+the case.
+
+| Draft buffer | Draft text = final text, exact | Normalized |
+|---|---|---|
+| 192 ms of real tail, no zeros | 31 % | 42 % |
+| 192 ms of real tail + 480 ms of zeros (default) | 70 % | 75 % |
+| 448 ms of real tail + zeros | 81 % | not measured |
+
+A longer real tail gives a better match, but the draft comes later.
+
+The draft does not change the final behaviour. The end-of-turn rule is the same. The service
+transcribes the full final segment again and publishes it on `io.user.speak`.
+
+| Rule | Behaviour |
+|---|---|
+| Number | One draft for each pause. A new pause after new speech gives a new draft. |
+| Short sound | A turn with less than 256 ms of speech gives no draft. |
+| Long turn | After a forced cut, the draft holds the held text of the turn, then the text of the new audio. |
+| Value | The service rounds the value up to a full frame of 32 ms. The maximum is 19 frames (608 ms). |
+| Priority | The service drops a draft when a newer segment waits in the queue, or when the queue is full. |
+| Fault | A failed draft gives a log line only. |
+| Voice activity | A draft publishes no `io.user.voice.activity`. |
+| Raw mode | `RAW_AUDIO` gives no draft. |
+
+A draft is best effort. Its text can differ from the final text. Do not use it as a user message.
+
+One thread transcribes all the segments. In the Discord mode, a draft of one speaker that is in
+transcription delays the segment of a different speaker by the time of this transcription.
+
+The delay is `DEFAULT_DRAFT_SILENCE_FRAMES` in `src/segmenter.rs`.
 
 ### Audio before the first word
 
@@ -419,7 +465,9 @@ cargo test
 The tests cover the mode selection, the construction of the transcription event, the stereo to
 mono downmix of the Discord audio, and the VAD segmentation of `src/segmenter.rs`: the start and the
 end of a segment, the discard of a burst too short to be a word, the forced cut of a long turn, and
-the preroll. They also cover `SpeakerPipeline::flush`, which closes the turn of a speaker who left.
+the preroll. They cover the drafts: one for each pause, none for a cough, the length of the draft, the same
+final segment with and without drafts, and the priority of a real segment in the queue. They also cover
+`SpeakerPipeline::flush`, which closes the turn of a speaker who left.
 The tests of `src/vocabulary.rs` cover the file format, the reload of the file, and the correction
 of the text: the variants, the near forms of a long term, and the ordinary speech that must stay
 the same. The tests do not load the model. `cargo test --features cuda` compiles the GPU build.
@@ -431,5 +479,6 @@ toolchain.
 ## 🔌 NATS interface
 
 - **Publishes on:** `io.user.speak` (transcript, with `speaker` in the Discord mode),
+  `io.user.speak.draft` (best-effort transcript during a pause),
   `io.user.speak.raw` (only with `RAW_AUDIO`), `io.user.voice.activity` (start and end of each turn of speech)
 - **Subscribes to:** `io.discord.voice.frame` (only with `--discord`)

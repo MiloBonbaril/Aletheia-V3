@@ -31,3 +31,12 @@ def test_a_late_event_of_a_finished_request_takes_no_transaction():
 
 def test_no_transaction_gives_none():
     assert match_transaction({}, {"correlation_id": "a"}, set()) is None
+
+
+def test_only_cortex_prompt_binds_a_new_correlation_id():
+    active, seen = txs("A"), set()
+    # The context.ready of a draft or of a warm-up comes before the cortex.prompt: it takes nothing.
+    assert match_transaction(active, {"correlation_id": "warmup-1"}, seen, may_bind=False) is None
+    assert "correlation_id" not in active["A"] and not seen
+    assert match_transaction(active, {"correlation_id": "a"}, seen)["id"] == "A"
+    assert match_transaction(active, {"correlation_id": "a"}, seen, may_bind=False)["id"] == "A"

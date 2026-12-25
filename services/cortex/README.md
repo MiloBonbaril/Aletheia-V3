@@ -9,12 +9,19 @@ flows between the I/O services and the cognitive core.
   `hippocampe.context.build` in parallel. It does not wait for the memory.
 - **Session tracking:** it follows each interaction with a `correlation_id` and a `session_id`. All
   ingress events use the session `global_session`. The sessions are in memory only.
+- **Speculative transcription:** it receives `io.user.speak.draft` during the pause that may end a
+  voice turn. It dispatches `cortex.prompt.draft` and `hippocampe.context.build` with a new
+  `correlation_id`. The prompt has the same format as the final prompt. A draft is not an
+  interaction: the cortex publishes no `cortex.interaction.started`, and it opens no session.
+- **Message order:** one subscription (`io.user.>`) reads `io.user.speak` and
+  `io.user.speak.draft`. Thus a draft does not overtake a final message.
 - **Speaker attribution:** it puts the name of the speaker in front of a voice transcript. For raw
   audio, it builds the text `"<name> said (voice):"`, or an empty text if the name is unknown. An
   empty prompt tells the hippocampe to skip the RAG search.
 - **Proactivity:** it processes `limbic.proactive.trigger` exactly as a user message. It keeps the
   `source` field to identify the origin.
-- **Interaction signal:** it publishes `cortex.interaction.started` for each dispatch. The `limbic`
+- **Interaction signal:** it publishes `cortex.interaction.started` for each dispatch of an
+  interaction. The `limbic`
   service uses this signal to reset its boredom gauge.
 - **Fragment monitoring:** it receives `lobe.fragment_stream` and counts the fragments of the
   session.
@@ -45,11 +52,13 @@ cargo run --release
 cargo test
 ```
 
-The tests cover the pure functions: the label of the interaction source, and the construction of the
-prompt text for a voice message with or without a speaker name.
+The tests cover the pure functions: the label of the interaction source, the channel selection, the
+construction of the prompt text for a voice message with or without a speaker name, and the event of
+a draft or final transcript.
 
 ## 🔌 NATS interface
 
-- **Subscribes to:** `io.user.msg.text`, `io.user.speak`, `io.user.speak.raw`,
-  `limbic.proactive.trigger`, `lobe.fragment_stream`
-- **Publishes on:** `cortex.prompt`, `hippocampe.context.build`, `cortex.interaction.started`
+- **Subscribes to:** `io.user.msg.text`, `io.user.speak`, `io.user.speak.draft`,
+  `io.user.speak.raw`, `limbic.proactive.trigger`, `lobe.fragment_stream`
+- **Publishes on:** `cortex.prompt`, `cortex.prompt.draft`, `hippocampe.context.build`,
+  `cortex.interaction.started`

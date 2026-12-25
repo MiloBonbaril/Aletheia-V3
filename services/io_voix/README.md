@@ -8,10 +8,13 @@ This service gives a voice to the VTuber. It is written in **Python**.
 - It synthesizes a continuous audio stream with **Audio8 TTS Preview 0.6B** (Apache-2.0, 44.1 kHz).
 - It sends the audio to the default output device, or to a virtual audio cable such as VB-Cable. It
   plays the fragments one after the other with no interruption.
-- It publishes the audio of each fragment on `io.voice.speak.audio`. Thus a different service, for
-  example the Discord bridge, can play the audio without the local loudspeaker. The last fragment of
-  an answer always gives a message, with an empty `audio` if it has no text: the player uses it to
-  know that the answer ended.
+- It publishes the audio of each fragment on `io.voice.speak.audio`, one WAV for each fragment. The
+  avatar uses it. The last fragment of an answer always gives a message, with an empty `audio` if it
+  has no text.
+- With `MUTE_LOCAL_PLAYBACK`, it also publishes each chunk on `io.voice.speak.chunk` as soon as the
+  chunk is synthesized. The Discord bridge plays these chunks, thus the audio starts before the end
+  of the fragment. One publisher task keeps the order. Each fragment ends with a closing message
+  (`is_final`), also when the synthesis fails.
 - It publishes the time references `io.voice.speak.start` and `io.voice.speak.end` **only when it
   plays the sound itself**. With `MUTE_LOCAL_PLAYBACK`, the player (`io_discord`) publishes them.
   The `lobe_frontal` waits for `io.voice.speak.end` with `is_last` before it answers the next
@@ -25,25 +28,71 @@ the speech: a fragment of 4 seconds needs approximately 1.4 seconds of synthesis
 waits for the full fragment, the time to first audio goes above 2 seconds.
 
 `engine.py` thus gives the audio in chunks. The first chunk is short, because it sets the time to
-first audio. The next chunks become longer, because each call has a fixed cost. Each chunk gives
-2.2 times more speech than the time it needs, thus the playback buffer always grows.
+first audio. The next chunks become longer, because the cost of the decode increases with the length
+of the speech. The default sizes are 3, 4, 5, 8, 16, 32, then 64 frames. With a first chunk of 3
+frames, the time to first audio is 36 ms (measured).
 
 The decoder of the codec is fully causal. The service decodes the frames from frame 0 each time, and
 sends only the new tail. The part that is already played does not change, thus the joint between two
 chunks is clean. The service needs no cross-fade.
 
-Measured on an RTX 5070 Ti with no other load, with INT8 weights, for one fragment of 4.2 seconds:
+### One prefill for each fragment
+
+The engine has its own copy of the generation loop of `model.generate`. The loop keeps its state from
+one chunk to the next chunk. Thus the service prefills the prompt one time only for each fragment.
+
+The start of the prompt is the same for all fragments: the instruction and the reference voice (320
+columns with the default voice). The service prefills this part one time at the start. For each
+fragment, it computes only the last 96 columns again. 96 columns hold approximately 300 characters of
+text. A longer text uses a full prefill, which adds approximately 11 ms.
+
+### Two manual CUDA graphs
+
+In eager mode, the prefill costs 20 ms for 2 columns and for 338 columns, because the kernel launches
+set the cost. The decode of a short chunk costs 10 ms for the same reason. The engine captures the two
+operations in CUDA graphs (`torch.cuda.CUDAGraph`). A graph replays the same kernels as eager mode,
+thus the prefill output is bit for bit the same as eager mode at the same width. The decode of 2
+frames differs from eager mode by 0.004 at most on the samples. The joint between two chunks already
+differs by 0.02 to 0.04. The prefill costs 9 ms and the first decode 3 ms. Do not use
+`torch.compile` for the prefill: it measures 100 to 300 ms with these INT8 weights.
+
+### Measurements
+
+All the measurements in this section use the previous default sizes: 2, 3, 5, 8, 16, 32, then 64
+frames.
+
+Measured on an RTX 5070 Ti with no other load, with INT8 weights, for one fragment of 4.1 seconds:
 
 | Chunk | Arrives at | Gives | Buffer margin |
 |---|---|---|---|
-| 0 | **98 ms** | 372 ms | — |
-| 1 | 236 ms | 557 ms | +233 ms |
-| 2 | 472 ms | 1115 ms | +555 ms |
-| 3 | 927 ms | 2183 ms | +1214 ms |
+| 0 | **28 ms** | 93 ms | — |
+| 1 | 62 ms | 139 ms | +59 ms |
+| 2 | 112 ms | 232 ms | +148 ms |
+| 3 | 185 ms | 372 ms | +308 ms |
+| 4 | 320 ms | 743 ms | +544 ms |
+| 5 | 583 ms | 1486 ms | +1025 ms |
 
-End to end, through NATS, the first `io.voice.speak.start` comes **120 ms** after the fragment. The
-real-time factor is **0.22**. A game or a busy LLM on the same GPU makes these numbers worse: with
-one game at 54 % of the GPU, the real-time factor goes to 0.32.
+Time to first audio of `stream_fragment`, 12 fragments for each sentence:
+
+| Sentence | Before: median / maximum | After: median / maximum | Real-time factor after |
+|---|---|---|---|
+| Short (1.1 s of speech) | 94 / 99 ms | **27 / 28 ms** | 0.22 |
+| Medium (3 s) | 94 / 97 ms | **27 / 28 ms** | 0.19 |
+| Long (9 s) | 117 / 143 ms | **28 / 28 ms** | 0.18 |
+
+The smallest buffer margin is +51 ms on 102 fragments. With a synthetic load that uses the GPU half
+of the time, the time to first audio is 33 to 35 ms, the real-time factor is 0.23 to 0.28, and the
+smallest margin is +47 ms.
+
+A first chunk of 1 frame gives 19 ms, but the margin goes down to 11 ms. It is too small for a GPU
+that also runs the LLM.
+
+The warmup decodes each length from 1 to 68 frames one time. cuDNN needs approximately 20 ms more for
+each new length. The warmup needs approximately 6 seconds with a warm Inductor cache.
+
+The process VRAM goes from 2128 MiB to 2278 MiB, because of the two manual graphs.
+
+The measurement through NATS to `io.voice.speak.start` was not done again after this change.
 
 ## ⚙️ Configuration and start
 
@@ -59,7 +108,7 @@ start. The revision is pinned in `engine.py`, because the model runs with `trust
 The NATS address is in the source code. The service does not read `NATS_URL`.
 
 The first start compiles the CUDA graphs. This needs approximately 90 seconds. The next starts need
-**4 seconds**, because the Inductor cache keeps the result. The warmup does this work before the
+approximately **6 seconds**, because the Inductor cache keeps the result. The warmup does this work before the
 first fragment.
 
 `engine.py` puts that cache in `models/.inductor-cache` (approximately 100 MB). This is deliberate:
@@ -160,7 +209,7 @@ time. Float32 costs 250 MiB more and it is slower (122 ms against 71 ms for 200 
 | `A8_VOICE_WAV` | *(empty)* | The path of the reference recording. Empty gives the default voice. |
 | `A8_VOICE_TEXT` | *(empty)* | The exact transcript of the reference recording. Necessary with `A8_VOICE_WAV`. |
 | `A8_MODEL_DIR` | `models/audio8-tts-0.6b` | The directory of the model files. |
-| `A8_CHUNK_SCHEDULE` | `8,12,24,48,96` | The size in frames of each chunk. The service keeps the last value for the following chunks. One frame is 46.4 ms of speech. |
+| `A8_CHUNK_SCHEDULE` | `3,4,5,8,16,32,64` | The size in frames of each chunk. The service keeps the last value for the following chunks. One frame is 46.4 ms of speech. |
 | `A8_MAX_FRAMES` | `512` | The maximum number of frames for one fragment (23.8 s). |
 | `A8_TEMPERATURE` | `0.7` | The sampling temperature. |
 | `A8_TOP_P` | `0.9` | The nucleus sampling threshold. |
@@ -174,25 +223,38 @@ time. Float32 costs 250 MiB more and it is slower (122 ms against 71 ms for 200 
 - **The payload of `io.voice.speak.audio` is larger.** 44.1 kHz gives approximately 86 KiB of base64
   for each second of speech. The NATS limit of 1 MB comes at approximately 11 seconds of speech in
   one fragment. The lobe frontal cuts at punctuation marks, thus the fragments stay far below.
-- **The RAS window restarts at each chunk.** The anti-repetition guard of the model forgets the last
-  10 frames at each boundary. There are 4 or 5 boundaries for each fragment. To remove this, you must
-  write the generation loop again.
+- **The generation loop is a copy.** `engine.py` copies the loop of `ArkttsModel.generate`, and it
+  calls the private functions of the model. The model revision is pinned. If you change the revision,
+  run `python engine.py`: it compares the codes of the two loops.
+- **The cached prefill does not give the same bits as a full prefill.** bfloat16 kernels round
+  differently when the width of the batch changes. The largest difference on the semantic logits is
+  0.19. The top-1 token is the same, but the sampled codes of the two paths become different after
+  some frames. The two paths are at the same distance from a float32 computation of the same weights
+  (median 0.21 cached, 0.19 full, on 25 texts).
 
 ## 🧪 Tests
 
 ```bash
 pytest tests/            # pure functions, no GPU
-python engine.py         # self-check on the GPU: latency, buffer margin, continuity
+python engine.py         # self-check on the GPU
 ```
 
-`python engine.py` synthesizes one sentence. It fails if a chunk comes too late for the playback, or
-if the signal has a discontinuity at a joint.
+`python engine.py` checks these points:
+
+- The loop gives the same codes as `model.generate` with the same seed and a full prefill.
+- The fragments do not change the cache of the constant part of the prompt.
+- The streamed signal is the same as one decode of all the codes (largest difference 0.1).
+- No chunk comes too late for the playback.
+
+It also reports the difference between the cached prefill and the full prefill.
 
 ## 🔌 NATS interface
 
 - **Subscribes to:** `lobe.fragment_stream`
-- **Publishes on:** `io.voice.speak.audio`; `io.voice.speak.start` and `io.voice.speak.end` without
-  `MUTE_LOCAL_PLAYBACK` only. Each message carries the `correlation_id` of the fragment.
+- **Publishes on:** `io.voice.speak.audio`; `io.voice.speak.chunk` with `MUTE_LOCAL_PLAYBACK` only;
+  `io.voice.speak.start` and `io.voice.speak.end` without `MUTE_LOCAL_PLAYBACK` only. Each message
+  carries the `correlation_id` of the fragment.
 
-The contract does not change. The service sends one WAV for each fragment, not one for each chunk.
-`io_discord` and `io_visage` need no modification: `FFmpegPCMAudio` finds the rate in the WAV header.
+`io.voice.speak.audio` gives one WAV for each fragment. `io_visage` uses it. `io.voice.speak.chunk`
+gives the same audio in chunks, as soon as each chunk is synthesized. `io_discord` plays these
+chunks. It does not use `FFmpegPCMAudio`. See `NATS_TOPICS.md` for the two payloads.

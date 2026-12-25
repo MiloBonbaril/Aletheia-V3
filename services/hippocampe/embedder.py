@@ -2,7 +2,7 @@
 
 Le GGUF ne se charge pas dans sentence-transformers : un llama-server en mode
 `--embedding` le sert sur EMBED_URL (entrée `llama-server-embed` de
-services/terminal/services.toml, sur CPU). Voir docs/adr/0008.
+services/terminal/services.toml, sur GPU). Voir docs/adr/0008.
 
 Le modèle attend un préfixe de tâche (fiche du modèle, « Task Instruction
 Prefixes ») : la recherche est asymétrique, un préfixe pour les requêtes et un

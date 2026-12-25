@@ -9,7 +9,7 @@ import soundfile as sf
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from audio import AudioChunk, encode_wav_b64, queue_fragment
+from audio import EMPTY, AudioChunk, chunk_messages, encode_wav_b64, queue_fragment
 
 SERVICE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -129,3 +129,53 @@ def test_queue_fragment_carries_the_correlation_id_to_the_player():
     queue_fragment([_chunk(4)], 1, "x", True, queued.append, "corr-1")
 
     assert all(item.correlation_id == "corr-1" for item in queued)
+
+
+def _pcm(payload):
+    return np.frombuffer(base64.b64decode(payload["pcm"]), dtype="<i2")
+
+
+def test_chunk_messages_keep_the_order_and_close_the_fragment():
+    sent = []
+
+    queue_fragment([_chunk(4), _chunk(8)], 2, "Salut.", True, chunk_messages(44100, sent.append), "c1")
+
+    assert [p["chunk"] for p in sent] == [0, 1, 2]
+    assert [len(_pcm(p)) for p in sent] == [4, 8, 0]
+    assert [p["is_final"] for p in sent] == [False, False, True]
+    assert all(
+        (p["sequence"], p["is_last"], p["text"], p["correlation_id"], p["sample_rate"])
+        == (2, True, "Salut.", "c1", 44100)
+        for p in sent
+    )
+
+
+def test_chunk_messages_give_s16le_and_clip():
+    sent = []
+    samples = np.array([0.0, 0.5, -1.0, 1.5, -1.5], dtype=np.float32)
+
+    chunk_messages(44100, sent.append)(AudioChunk(samples, 0, "x", False, True, False))
+
+    assert _pcm(sent[0]).tolist() == [0, 16383, -32767, 32767, -32768]
+
+
+def test_failed_synthesis_still_sends_the_closing_chunk():
+    def broken():
+        raise RuntimeError("CUDA out of memory")
+        yield
+
+    for is_last in (False, True):
+        sent = []
+        try:
+            queue_fragment(broken(), 4, "x", is_last, chunk_messages(44100, sent.append))
+        except RuntimeError:
+            pass
+        assert [(p["chunk"], p["pcm"], p["is_final"], p["is_last"]) for p in sent] == [(0, "", True, is_last)]
+
+
+def test_an_empty_last_fragment_gives_one_closing_chunk():
+    sent = []
+
+    chunk_messages(44100, sent.append)(AudioChunk(EMPTY, 5, "", True, True, True, "c1"))
+
+    assert [(p["pcm"], p["is_final"], p["is_last"]) for p in sent] == [("", True, True)]

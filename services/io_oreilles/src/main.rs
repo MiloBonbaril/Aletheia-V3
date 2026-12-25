@@ -9,7 +9,7 @@ use tracing::{info, error};
 use std::path::PathBuf;
 
 mod segmenter;
-use segmenter::{FrameOutcome, VadSegmenter};
+use segmenter::{FrameOutcome, SegmentKind, VadSegmenter};
 
 mod stt;
 mod vocabulary;
@@ -29,6 +29,48 @@ struct TranscriptionEvent {
 /// Un locuteur Discord : son identifiant (stable, la clé) et son nom affiché (le contexte, qui
 /// peut changer). `None` pour le micro local, qui n'a pas d'identité.
 type Speaker = Option<(String, String)>;
+
+/// Un morceau d'audio des fils VAD vers le fil STT.
+struct SpeechChunk {
+    audio: Vec<f32>,
+    /// `None` pour le micro local.
+    speaker: Speaker,
+    kind: SegmentKind,
+}
+
+/// Envoie un morceau au fil STT. Un brouillon n'attend jamais : file pleine, il est perdu, et
+/// le fil VAD continue d'écouter. Un vrai morceau attend sa place.
+fn send_chunk(tx: &mpsc::Sender<SpeechChunk>, chunk: SpeechChunk) {
+    if chunk.kind == SegmentKind::Draft {
+        // File fermée : le prochain vrai morceau arrête le service avec sa cause.
+        let _ = tx.try_send(chunk);
+    } else if let Err(e) = tx.blocking_send(chunk) {
+        fatal("le fil STT ne reçoit plus les segments", e);
+    }
+}
+
+/// Le prochain morceau à transcrire. Un brouillon ne passe que si rien n'attend derrière lui :
+/// il ne doit pas retarder un vrai segment. `None` quand la file est fermée.
+fn next_chunk(rx: &mut mpsc::Receiver<SpeechChunk>) -> Option<SpeechChunk> {
+    let mut chunk = rx.blocking_recv()?;
+    while chunk.kind == SegmentKind::Draft {
+        match rx.try_recv() {
+            Ok(newer) => chunk = newer,
+            Err(_) => break,
+        }
+    }
+    Some(chunk)
+}
+
+/// Le texte d'un brouillon : le texte retenu du tour (coupes forcées), puis celui du morceau.
+/// Le texte retenu ne change pas.
+fn draft_text(held: Option<&Vec<String>>, text: &str) -> String {
+    let mut parts: Vec<&str> = held.into_iter().flatten().map(String::as_str).collect();
+    if !text.is_empty() {
+        parts.push(text);
+    }
+    parts.join(" ")
+}
 
 #[derive(Serialize)]
 struct VoiceActivityEvent {
@@ -107,6 +149,48 @@ mod tests {
         assert_eq!(payload, br#"{"speaker_id":"42","speaker":"Milo","speaking":true}"#);
         let (_, payload) = voice_activity(None, false);
         assert_eq!(payload, br#"{"speaking":false}"#);
+    }
+
+    fn chunk(kind: SegmentKind, first: f32) -> SpeechChunk {
+        SpeechChunk { audio: vec![first], speaker: None, kind }
+    }
+
+    #[test]
+    fn a_draft_never_waits_in_front_of_a_newer_chunk() {
+        let (tx, mut rx) = mpsc::channel(8);
+        for (kind, n) in [
+            (SegmentKind::Draft, 1.0),
+            (SegmentKind::Draft, 2.0),
+            (SegmentKind::Final, 3.0),
+            (SegmentKind::Partial, 4.0),
+            (SegmentKind::Draft, 5.0),
+        ] {
+            send_chunk(&tx, chunk(kind, n));
+        }
+        drop(tx);
+        let seen: Vec<f32> =
+            std::iter::from_fn(|| next_chunk(&mut rx)).map(|c| c.audio[0]).collect();
+        assert_eq!(seen, [3.0, 4.0, 5.0]);
+    }
+
+    #[test]
+    fn a_draft_is_dropped_when_the_queue_is_full() {
+        let (tx, mut rx) = mpsc::channel(1);
+        send_chunk(&tx, chunk(SegmentKind::Final, 1.0));
+        send_chunk(&tx, chunk(SegmentKind::Draft, 2.0)); // must not block
+        drop(tx);
+        assert_eq!(next_chunk(&mut rx).map(|c| c.audio[0]), Some(1.0));
+        assert!(next_chunk(&mut rx).is_none());
+    }
+
+    #[test]
+    fn a_draft_joins_the_held_text_without_changing_it() {
+        let held = vec!["un".to_string(), "deux".to_string()];
+        assert_eq!(draft_text(Some(&held), "trois"), "un deux trois");
+        assert_eq!(draft_text(Some(&held), ""), "un deux");
+        assert_eq!(draft_text(None, "trois"), "trois");
+        assert_eq!(draft_text(None, ""), "");
+        assert_eq!(held.len(), 2);
     }
 
     #[test]
@@ -273,10 +357,13 @@ async fn main() -> Result<()> {
 
     // 2. Setup Thread 2 -> Thread 3 Queue. The identity rides along so downstream
     // (cortex) can attribute the segment to a Discord speaker; local mic audio has none.
-    // Le booléen dit si ce morceau ferme le tour de parole. Un morceau non final vient d'une
-    // coupe forcée : on le transcrit tout de suite, mais on ne publie rien tant que la personne
-    // parle encore — sinon Aletheia répondrait à une demi-phrase et lui couperait la parole.
-    let (tx_speech, mut rx_speech) = mpsc::channel::<(Vec<f32>, Speaker, bool)>(32);
+    // `SegmentKind` dit ce qu'est le morceau. `Partial` vient d'une coupe forcée : on le
+    // transcrit tout de suite, mais on ne publie rien tant que la personne parle encore — sinon
+    // Aletheia répondrait à une demi-phrase et lui couperait la parole. `Draft` est la copie du
+    // tour pendant une pause : sa transcription part sur `io.user.speak.draft`, au mieux.
+    let (tx_speech, mut rx_speech) = mpsc::channel::<SpeechChunk>(32);
+    // Lu une seule fois, pour le micro comme pour Discord.
+    let draft_frames = segmenter::draft_silence_frames(std::env::var("STT_DRAFT_SILENCE_MS").ok().as_deref());
     // Tout ce que le service publie passe par cette file et une seule boucle : NATS garde
     // l'ordre d'un même client, donc la fin de parole (`speaking: false`) part toujours après
     // le `io.user.speak` du même tour. Le lobe_frontal compte là-dessus pour trouver le
@@ -375,7 +462,7 @@ async fn main() -> Result<()> {
     std::thread::spawn(move || {
         info!("Started VAD Thread (Thread 2)");
 
-        let mut segmenter = VadSegmenter::new();
+        let mut segmenter = VadSegmenter::new().draft_after(draft_frames);
         let mut internal_buf = Vec::new();
         let mut vad_buf = Vec::new();
 
@@ -457,9 +544,7 @@ async fn main() -> Result<()> {
                             }
                             FrameOutcome::SpeechEnded(segment) => {
                                 info!("Speech ended. Captured {} samples.", segment.len());
-                                if let Err(e) = tx_speech.blocking_send((segment, None, true)) {
-                                    fatal("le fil STT ne reçoit plus les segments", e);
-                                }
+                                send_chunk(&tx_speech, SpeechChunk { audio: segment, speaker: None, kind: SegmentKind::Final });
                             }
                             FrameOutcome::SpeechContinues(chunk) => {
                                 info!(
@@ -467,9 +552,10 @@ async fn main() -> Result<()> {
                                     chunk.len(),
                                     chunk.len() / 16_000
                                 );
-                                if let Err(e) = tx_speech.blocking_send((chunk, None, false)) {
-                                    fatal("le fil STT ne reçoit plus les segments", e);
-                                }
+                                send_chunk(&tx_speech, SpeechChunk { audio: chunk, speaker: None, kind: SegmentKind::Partial });
+                            }
+                            FrameOutcome::SpeechPaused(audio) => {
+                                send_chunk(&tx_speech, SpeechChunk { audio, speaker: None, kind: SegmentKind::Draft });
                             }
                             FrameOutcome::SpeechDiscarded { speech_frames } => info!(
                                 "Speech discarded: only {} speech frame(s) (~{} ms), below the minimum.",
@@ -560,15 +646,14 @@ async fn main() -> Result<()> {
             let mut pipelines: std::collections::HashMap<String, (String, SpeakerPipeline, Instant)> =
                 std::collections::HashMap::new();
 
-            let send = |chunk: Vec<f32>, id: &str, name: &str, is_final: bool| {
-                if is_final {
-                    info!("Speech ended for {}. Captured {} samples.", name, chunk.len());
-                } else {
-                    info!("Speech still running for {}. Forced cut at {} samples.", name, chunk.len());
+            let send = |audio: Vec<f32>, id: &str, name: &str, kind: SegmentKind| {
+                match kind {
+                    SegmentKind::Final => info!("Speech ended for {}. Captured {} samples.", name, audio.len()),
+                    SegmentKind::Partial => info!("Speech still running for {}. Forced cut at {} samples.", name, audio.len()),
+                    SegmentKind::Draft => {}
                 }
-                if let Err(e) = tx_speech_discord.blocking_send((chunk, Some((id.to_string(), name.to_string())), is_final)) {
-                    fatal("le fil STT ne reçoit plus les segments Discord", e);
-                }
+                let speaker = Some((id.to_string(), name.to_string()));
+                send_chunk(&tx_speech_discord, SpeechChunk { audio, speaker, kind });
             };
 
             loop {
@@ -577,7 +662,7 @@ async fn main() -> Result<()> {
                         let (name, pipeline, seen) = match pipelines.entry(speaker_id.clone()) {
                             Entry::Occupied(e) => e.into_mut(),
                             Entry::Vacant(e) => match SpeakerPipeline::new() {
-                                Ok(p) => e.insert((speaker_name.clone(), p, Instant::now())),
+                                Ok(p) => e.insert((speaker_name.clone(), p.draft_after(draft_frames), Instant::now())),
                                 Err(err) => fatal("initialisation du pipeline d'un locuteur Discord", err),
                             },
                         };
@@ -588,8 +673,8 @@ async fn main() -> Result<()> {
                         if confirmed {
                             let _ = tx_out_vad.send(voice_activity(Some((speaker_id.clone(), name.clone())), true));
                         }
-                        for (chunk, is_final) in chunks {
-                            send(chunk, &speaker_id, name, is_final);
+                        for (chunk, kind) in chunks {
+                            send(chunk, &speaker_id, name, kind);
                         }
                     }
                     Err(RecvTimeoutError::Timeout) => {}
@@ -607,7 +692,7 @@ async fn main() -> Result<()> {
                     if let Some((name, mut pipeline, _)) = pipelines.remove(&id) {
                         info!("No frame from {} for {:?}: the speaker left.", name, SPEAKER_GONE_AFTER);
                         if let Some(segment) = pipeline.flush() {
-                            send(segment, &id, &name, true);
+                            send(segment, &id, &name, SegmentKind::Final);
                         }
                     }
                 }
@@ -624,7 +709,11 @@ async fn main() -> Result<()> {
         // les longs tours de parole. Un tour coupé donne plusieurs messages, pas un tronqué.
         let tx_out_raw = tx_out.clone();
         tokio::spawn(async move {
-            while let Some((speech, speaker, is_final)) = rx_speech.recv().await {
+            while let Some(SpeechChunk { audio: speech, speaker, kind }) = rx_speech.recv().await {
+                // Pas de texte en mode brut, donc pas de brouillon.
+                if kind == SegmentKind::Draft {
+                    continue;
+                }
                 info!("Received speech chunk of len {} (raw mode)", speech.len());
                 let start = std::time::Instant::now();
                 let wav_data = create_wav_data(&speech);
@@ -647,7 +736,7 @@ async fn main() -> Result<()> {
                         error!("Failed to serialize raw audio event: {:?}", e);
                     }
                 }
-                if is_final {
+                if kind == SegmentKind::Final {
                     let _ = tx_out_raw.send(voice_activity(speaker, false));
                 }
             }
@@ -689,9 +778,31 @@ async fn main() -> Result<()> {
             let mut pending: std::collections::HashMap<Option<String>, Vec<String>> =
                 std::collections::HashMap::new();
 
-            while let Some((speech, speaker, is_final)) = rx_speech.blocking_recv() {
-                info!("Received speech chunk of len {}", speech.len());
+            while let Some(SpeechChunk { audio: speech, speaker, kind }) = next_chunk(&mut rx_speech) {
                 let start = std::time::Instant::now();
+                if kind == SegmentKind::Draft {
+                    // Ni activité vocale, ni écriture dans `pending` : le segment final est
+                    // retranscrit en entier, comme sans brouillon.
+                    match engine.transcribe(&speech) {
+                        Ok(text) => {
+                            let id = speaker.as_ref().map(|(id, _)| id.clone());
+                            let text = draft_text(pending.get(&id), &text);
+                            info!("Draft in {:?}: {}", start.elapsed(), text);
+                            if text.is_empty() {
+                                continue;
+                            }
+                            let event = TranscriptionEvent { text, speaker: speaker.map(|(_, name)| name) };
+                            match serde_json::to_vec(&event) {
+                                // Boucle de publication fermée : le tour final arrête le service.
+                                Ok(payload) => { let _ = tx_out_stt.send(("io.user.speak.draft", payload)); }
+                                Err(e) => error!("Failed to serialize draft event: {:?}", e),
+                            }
+                        }
+                        Err(e) => error!("Draft transcription failed: {}", e),
+                    }
+                    continue;
+                }
+                info!("Received speech chunk of len {}", speech.len());
                 match engine.transcribe(&speech) {
                     Ok(text) => {
                         info!("Transcribed in {:?}: {}", start.elapsed(), text);
@@ -707,7 +818,7 @@ async fn main() -> Result<()> {
                 // Coupe forcée : on garde le texte et on laisse la personne finir. La sortie du
                 // `match` ci-dessus est volontairement hors du `continue` — un morceau qui échoue
                 // ne doit pas emporter le texte déjà accumulé pour ce tour.
-                if !is_final {
+                if kind == SegmentKind::Partial {
                     continue;
                 }
                 let full = pending.remove(&speaker.as_ref().map(|(id, _)| id.clone())).unwrap_or_default().join(" ");

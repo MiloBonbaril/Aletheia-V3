@@ -1,5 +1,4 @@
 import asyncio
-import io
 import json
 import logging
 import sys
@@ -11,11 +10,10 @@ from discord.ext import commands, voice_recv
 
 from config import Config
 from voice import (
+    SpeechStream,
     build_recording_attachments,
-    decode_speak_audio,
     encode_voice_frame,
     format_recording_summary,
-    speak_events,
 )
 
 
@@ -76,6 +74,16 @@ def _new_bridge_sink(cog: "Voice") -> voice_recv.AudioSink:
     return voice_recv.SilenceGeneratorSink(_DiscordAudioBridge(cog))
 
 
+class _SpeechSource(discord.AudioSource):
+    """Le `SpeechStream` vu par le lecteur de discord.py : PCM direct, sans ffmpeg."""
+
+    def __init__(self, speech: SpeechStream) -> None:
+        self.speech = speech
+
+    def read(self) -> bytes:
+        return self.speech.read()
+
+
 class Voice(commands.Cog):
     voice = app_commands.Group(
         name="voice",
@@ -97,9 +105,9 @@ class Voice(commands.Cog):
         self.logger.info("Voice cog initialized.")
 
         self.nc = None
-        # (WAV ou None, payload) : un fragment sans audio n'entre que s'il clôt la réponse,
-        # pour que `io.voice.speak.end` parte quand même.
-        self.speak_queue: asyncio.Queue[tuple[bytes | None, dict]] = asyncio.Queue()
+        # Les flux à jouer, un par réponse ; `speech` est celui qui reçoit les tranches.
+        self.speak_queue: asyncio.Queue[SpeechStream] = asyncio.Queue()
+        self.speech: SpeechStream | None = None
         self.bot.loop.create_task(self.setup_nats())
         self._playback_task = self.bot.loop.create_task(self._playback_loop())
 
@@ -107,18 +115,27 @@ class Voice(commands.Cog):
         try:
             self.nc = await nats.connect("nats://localhost:4222", name="io_discord")
             self.logger.info("Connected to NATS.")
-            await self.nc.subscribe("io.voice.speak.audio", cb=self._on_speak_audio)
+            await self.nc.subscribe("io.voice.speak.chunk", cb=self._on_speak_chunk)
         except Exception as e:
             self.logger.error(f"Failed to connect to NATS: {e}")
 
-    async def _on_speak_audio(self, msg) -> None:
+    async def _on_speak_chunk(self, msg) -> None:
         try:
             payload = json.loads(msg.data.decode())
-            audio = decode_speak_audio(payload)
-            if audio is not None or payload.get("is_last"):
-                await self.speak_queue.put((audio, payload))
+            # Synthèse ratée, sans aucun son, au milieu d'une réponse : rien à jouer ni à dire.
+            if not (payload.get("pcm") or payload.get("chunk") or payload.get("is_last")):
+                return
+            if self.speech is None or not self.speech.feed(payload):
+                self.speech = SpeechStream(self._emit_speak_event)
+                self.speech.feed(payload)
+                self.speak_queue.put_nowait(self.speech)
         except Exception as e:
-            self.logger.error(f"Failed to handle speak audio: {e}")
+            self.logger.error(f"Failed to handle speak chunk: {e}")
+
+    def _emit_speak_event(self, subject: str, event: dict) -> None:
+        # Appelé par le thread du lecteur comme par la boucle : les deux passent par la
+        # même file de la boucle, donc l'ordre start/end est gardé.
+        asyncio.run_coroutine_threadsafe(self._publish_event(subject, event), self.bot.loop)
 
     async def _publish_event(self, subject: str, event: dict) -> None:
         if self.nc is None:
@@ -130,29 +147,29 @@ class Voice(commands.Cog):
 
     async def _playback_loop(self) -> None:
         """Plays queued Aletheia audio into whatever channel is currently joined, one
-        fragment at a time — dropped if nothing's joined (e.g. still muted/left).
+        answer stream at a time — dropped if nothing's joined (e.g. still muted/left).
 
-        Brackets each fragment with `io.voice.speak.start` / `.end`, even a dropped or empty
-        one: the lobe_frontal waits for the `.end` of the last fragment before it answers the
-        next message, so that event must never go missing."""
+        `SpeechStream` brackets each fragment with `io.voice.speak.start` / `.end`; the
+        `abort()` below closes whatever never got played, even a dropped or empty one: the
+        lobe_frontal waits for the `.end` of the last fragment before it answers the next
+        message, so that event must never go missing."""
         while True:
-            audio, payload = await self.speak_queue.get()
-            start, end = speak_events(payload)
-            await self._publish_event("io.voice.speak.start", start)
-            guild = self.bot.get_guild(Config.GUILD_ID)
-            vc = guild.voice_client if guild else None
-            if audio is not None and vc and vc.is_connected():
-                try:
-                    await self._play_and_wait(vc, audio)
-                except Exception as e:
-                    # A disconnect can land between the is_connected() check above and
-                    # vc.play() actually starting — don't let one dropped fragment kill
-                    # playback for the rest of the process.
-                    self.logger.error(f"Failed to play voice fragment: {e}")
-            await self._publish_event("io.voice.speak.end", end)
-            self.speak_queue.task_done()
+            speech = await self.speak_queue.get()
+            try:
+                guild = self.bot.get_guild(Config.GUILD_ID)
+                vc = guild.voice_client if guild else None
+                if not speech.silent and vc and vc.is_connected():
+                    await self._play_and_wait(vc, speech)
+            except Exception as e:
+                # A disconnect can land between the is_connected() check above and
+                # vc.play() actually starting — don't let one dropped answer kill
+                # playback for the rest of the process.
+                self.logger.error(f"Failed to play voice answer: {e}")
+            finally:
+                speech.abort()
+                self.speak_queue.task_done()
 
-    async def _play_and_wait(self, vc: discord.VoiceClient, audio: bytes) -> None:
+    async def _play_and_wait(self, vc: discord.VoiceClient, speech: SpeechStream) -> None:
         done = asyncio.Event()
 
         def after(err: Exception | None) -> None:
@@ -160,14 +177,14 @@ class Voice(commands.Cog):
                 self.logger.error(f"Playback error: {err}")
             self.bot.loop.call_soon_threadsafe(done.set)
 
-        # ffmpeg auto-detects the WAV header and resamples/upmixes to the
-        # 48kHz stereo s16le Discord voice requires, regardless of io_voix's
-        # native rate (24kHz mono) — same ffmpeg binary pcm_to_mp3() already relies on.
-        vc.play(discord.FFmpegPCMAudio(io.BytesIO(audio), pipe=True), after=after)
+        vc.play(_SpeechSource(speech), after=after)
         await done.wait()
 
     def cog_unload(self) -> None:
         self.logger.info("Cleaning up Voice cog resources.")
+        # Les `.end` en attente partent avant la fermeture de NATS.
+        if self.speech is not None:
+            self.speech.abort()
         self._playback_task.cancel()
         if self.nc and not self.nc.is_closed:
             self.bot.loop.create_task(self.nc.close())

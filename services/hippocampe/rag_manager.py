@@ -8,6 +8,10 @@ from embedder import EMBED_MODEL, AsyncEmbedder, document_text, query_text
 
 QDRANT_URL = os.getenv("QDRANT_URL", "localhost")
 QDRANT_PORT = int(os.getenv("QDRANT_PORT", "6333"))
+QDRANT_GRPC_PORT = int(os.getenv("QDRANT_GRPC_PORT", "6334"))
+# Le client gRPC de qdrant-client n'a pas d'échéance par défaut : on garde les 5 s de REST.
+QDRANT_TIMEOUT_SECONDS = 5.0
+GRPC_PROBE_TIMEOUT_SECONDS = 2.0
 # Le nom porte le modèle et la dimension : deux modèles ne partagent jamais un espace
 # vectoriel. L'ancienne collection MiniLM (`aletheia_memory`, 384 d) reste intacte.
 COLLECTION_NAME = os.getenv("RAG_COLLECTION", "aletheia_memory_eg2_768")
@@ -31,6 +35,8 @@ class RAGManager:
         # L'encodeur est un appel asynchrone list[str] -> list[list[float]] (normalisés).
         self.encoder = encoder or AsyncEmbedder()
         self.client = client or AsyncQdrantClient(host=QDRANT_URL, port=QDRANT_PORT)
+        # Un client injecté (tests) reste tel quel : start() ne cherche gRPC que sans lui.
+        self._prefer_grpc = client is None
         self.collection = collection
         self.dim = dim
         self.score_threshold = score_threshold
@@ -51,7 +57,27 @@ class RAGManager:
         if len(vector) != self.dim:
             raise CollectionMismatch(f"L'encodeur renvoie {len(vector)} d, EMBED_DIM vaut {self.dim}.")
         print(f"✅ Encodeur {EMBED_MODEL} prêt (dim={self.dim})")
+        await self.connect_qdrant()
         await self.ensure_collection()
+
+    async def connect_qdrant(self):
+        """Passe Qdrant en gRPC (environ trois fois plus rapide que REST). Garde le client
+        REST si le port gRPC ne répond pas. Le choix se fait une fois, au démarrage."""
+        if not self._prefer_grpc:
+            return
+        grpc_client = None
+        try:
+            grpc_client = AsyncQdrantClient(host=QDRANT_URL, port=QDRANT_PORT,
+                                            grpc_port=QDRANT_GRPC_PORT, prefer_grpc=True)
+            await asyncio.wait_for(grpc_client.get_collections(), GRPC_PROBE_TIMEOUT_SECONDS)
+        except Exception as e:
+            print(f"[RAG] gRPC indisponible sur le port {QDRANT_GRPC_PORT} ({type(e).__name__}), repli sur REST.")
+            if grpc_client is not None:
+                await grpc_client.close()
+            return
+        await self.client.close()
+        self.client = grpc_client
+        print(f"✅ Qdrant en gRPC (port {QDRANT_GRPC_PORT})")
 
     async def ensure_collection(self):
         """Crée la collection si elle manque ; refuse une collection d'une autre dimension."""
@@ -78,11 +104,11 @@ class RAGManager:
             return "Error saving memory: empty content."
         try:
             vector = (await self.encoder([document_text(content)]))[0]
-            await self.client.upsert(
+            await asyncio.wait_for(self.client.upsert(
                 collection_name=self.collection,
                 points=[PointStruct(id=str(uuid.uuid4()), vector=vector,
                                     payload={"content": content, "embed_model": EMBED_MODEL})],
-            )
+            ), QDRANT_TIMEOUT_SECONDS)
             return f'Successfully saved: "{content}" in the RAG memory.'
         except Exception as e:
             print(f"[RAG] Error saving memory: {e}")
@@ -96,11 +122,11 @@ class RAGManager:
             threshold = self.score_threshold
         try:
             vector = (await self.encoder([query_text(prompt)]))[0]
-            search_result = await self.client.search(
+            search_result = await asyncio.wait_for(self.client.search(
                 collection_name=self.collection,
                 query_vector=vector,
                 limit=limit,
-            )
+            ), QDRANT_TIMEOUT_SECONDS)
         except Exception as e:
             print("[RAG] Error querying memories: ", e)
             return ""

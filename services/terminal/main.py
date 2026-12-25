@@ -497,11 +497,22 @@ async def on_cleanup(app: web.Application) -> None:
     print("[terminal] arrêté.", flush=True)
 
 
+async def revalidate(request: web.Request, response: web.StreamResponse) -> None:
+    """Make the browser ask again for each file of the console.
+
+    The console is a set of modules with no build step, thus no hash in their
+    names. Without this header, a browser can keep an old module next to a new
+    one. A file that did not change costs one 304 on the loopback interface.
+    """
+    response.headers.setdefault("Cache-Control", "no-cache")
+
+
 def build_app() -> web.Application:
     app = web.Application()
     app["daemon"] = Daemon()
     app.add_routes(routes)
     app.router.add_static("/web/", WEB)
+    app.on_response_prepare.append(revalidate)
     app.on_startup.append(on_startup)
     app.on_cleanup.append(on_cleanup)
     return app

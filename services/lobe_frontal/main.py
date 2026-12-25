@@ -2,6 +2,7 @@ import os
 import json
 import nats
 import time
+import uuid
 import asyncio
 import logging
 from datetime import datetime
@@ -15,13 +16,19 @@ logging.basicConfig(
     handlers=[logging.FileHandler(os.path.join(os.path.dirname(__file__), "lobe_frontal.log"))]
 )
 logger = logging.getLogger("LobeFrontal")
+# En DEBUG, ces trois-là formatent le corps et les en-têtes de chaque requête avant de l'envoyer :
+# du travail sur le chemin critique, et des dizaines de Mo de log.
+for _name in ("openai", "httpx", "httpcore"):
+    logging.getLogger(_name).setLevel(logging.WARNING)
 
 from dotenv import load_dotenv
 from OpenAI.interface import OpenAIInterface
 from src import channels
+from src.cache_warmer import CORRELATION_PREFIX, CacheWarmer
+from src.draft_turn import Draft, DraftTurns, build_turn_messages
 from src.prompt_builder import PromptBuilder
 from src.fragments import take_fragment
-from src.turn_queue import apply_voice_activity, is_for_turn, take_latest, voice_active
+from src.turn_queue import apply_voice_activity, is_for_turn, last_word_arrived, take_latest, voice_active
 from tui import LobeTUI, ReasoningTrace
 
 load_dotenv()
@@ -32,8 +39,8 @@ MAX_TOOL_ITERATIONS = 10
 # Attente maximale de la parole libre avant de générer : au-delà, Aletheia parle quand même.
 # Couvre aussi un `io.user.voice.activity` perdu.
 FLOOR_MAX_WAIT_SECONDS = float(os.getenv("FLOOR_MAX_WAIT_SECONDS", "15"))
-# ponytail: marge fixe après la parole libre, pour le trajet io.user.speak → cortex → cortex.prompt
-# (io_oreilles publie la fin de parole juste après le message). À mesurer si un message rate le lot.
+# Marge maximale après la parole libre, pour le trajet io.user.speak → cortex → cortex.prompt
+# (io_oreilles publie la fin de parole juste après le message). Elle finit dès que ce message est là.
 FLOOR_GRACE_SECONDS = 0.2
 # Le paramètre « broadcast » du ticket 0004 : chaque réponse va à tous les modules (texte et voix),
 # quel que soit le canal du message. Faux par défaut : la réponse repart par le canal d'arrivée.
@@ -48,6 +55,14 @@ MODEL = os.getenv("LLM_MODEL", "llama-3.3-70b-versatile")
 TEMPERATURE = float(os.getenv("TEMPERATURE", 0.9))
 TOP_P = float(os.getenv("TOP_P", 0.95))
 REASONING_EFFORT = os.getenv("REASONING_EFFORT", "default")
+# Préchauffe du cache de llama-server entre les tours (src/cache_warmer.py).
+LLM_CACHE_WARMUP = os.getenv("LLM_CACHE_WARMUP", "true").lower() in ("1", "true", "yes")
+# Après une réponse dite à voix haute, la préchauffe attend : sinon elle prend le GPU pendant
+# qu'io_voix synthétise ses premières tranches (environ 200 ms), et la marge de lecture de la
+# voix tombe à presque 0 (mesuré : -2, 12 et 12 ms, contre 45 à 95 ms sinon).
+WARMUP_AFTER_SPEECH_SECONDS = 0.5
+# Inférence anticipée sur cortex.prompt.draft (src/draft_turn.py).
+LLM_DRAFT_TURNS = os.getenv("LLM_DRAFT_TURNS", "true").lower() in ("1", "true", "yes")
 
 prompt_builder = PromptBuilder()
 tui_app = LobeTUI()
@@ -207,24 +222,21 @@ async def main():
             corr_id = data.get("correlation_id", "")
             if corr_id in pending_contexts and not pending_contexts[corr_id].done():
                 pending_contexts[corr_id].set_result(data)
+            elif corr_id.startswith(CORRELATION_PREFIX) or corr_id in drafts.ignored:
+                logger.debug("Contexte d'une préchauffe ou d'un brouillon, ignoré.")
             else:
                 logger.warning(f"⚠️ Contexte reçu pour correlation_id inconnu ou expiré: {corr_id[:8]}...")
         except Exception as e:
             logger.error(f"Erreur parsing context.ready: {e}")
-
-    await nc.subscribe("hippocampe.context.ready", cb=context_ready_handler)
-    logger.info("👂 Lobe Frontal abonné à hippocampe.context.ready")
 
     async def mood_update_handler(msg):
         """Met en cache le mood canonique rediffusé par limbic (cf. #10) pour le prochain prompt."""
         try:
             prompt_builder.mood = json.loads(msg.data.decode())
             logger.info(f"🎭 Mood mis à jour: {prompt_builder.mood.get('emotion')} ({prompt_builder.mood.get('intensity')})")
+            warmer.prompt_changed()
         except Exception as e:
             logger.error(f"Erreur parsing mood.update: {e}")
-
-    await nc.subscribe("limbic.mood.update", cb=mood_update_handler)
-    logger.info("👂 Lobe Frontal abonné à limbic.mood.update")
 
     async def vision_state_handler(msg):
         """Met en cache le dernier état de l'écran publié par io_yeux pour le prochain prompt.
@@ -248,12 +260,11 @@ async def main():
         except Exception as e:
             logger.error(f"Erreur lobe.topic.generate: {e}")
             topic, thought = "", ""
+        warmer.invalidate()  # la réflexion a pris le slot
+        warmer.schedule()
         logger.info(f"💭 reasoning_content (topic) : {thought!r}")
         tui_app.append_output(f"\n💭 topic · reasoning_content : {thought or '(vide)'}\n→ sujet : {topic or '(aucun)'}\n")
         await nc.publish(msg.reply, json.dumps({"topic": topic}).encode())
-
-    await nc.subscribe("lobe.topic.generate", queue="lobe_workers", cb=topic_generate_handler)
-    logger.info("👂 Lobe Frontal abonné à lobe.topic.generate")
 
     # ── File « le dernier message gagne » (docs/audits/io_oreilles-discord-multi-speaker-2026-10-12.md, P1) ──
     # nats-py appelle les callbacks d'un abonnement l'un après l'autre : un `prompt_handler`
@@ -263,13 +274,16 @@ async def main():
     inbox: list[dict] = []
     inbox_ready = asyncio.Event()
     busy = False                 # vrai du début d'un tour jusqu'à ce qu'Aletheia se taise
+    generating = False           # vrai du début d'un tour jusqu'à l'écriture de sa réponse
     current_turn: dict | None = None
     voice_seen: float | None = None  # dernier io.voice.speak.start ou .end, de n'importe quel tour
     floor: set[str] = set()          # identifiants des locuteurs qui ont la parole (io.user.voice.activity)
     floor_names: dict[str, str] = {}  # identifiant → dernier pseudo connu, pour les logs
-    floor_changed = asyncio.Event()
+    floor_changed = asyncio.Event()  # aussi levé à l'arrivée d'un message
+    freed: tuple[float, str | None] = (0.0, None)  # quand la parole s'est libérée, et par qui
 
     async def voice_activity_handler(msg):
+        nonlocal freed
         try:
             event = json.loads(msg.data.decode())
         except Exception as e:
@@ -282,7 +296,10 @@ async def main():
             logger.info(f"💥 Collision : {event.get('speaker') or 'micro'} parle avant le premier son du tour.")
         if event.get("speaker_id"):
             floor_names[event["speaker_id"]] = event.get("speaker") or event["speaker_id"]
+        was_taken = bool(floor)
         apply_voice_activity(floor, event)
+        if was_taken and not floor:
+            freed = (time.monotonic(), event.get("speaker"))
         floor_changed.set()
 
     async def wait_for_floor():
@@ -300,7 +317,18 @@ async def main():
                 floor.clear()
                 return
             if not floor:
-                await asyncio.sleep(FLOOR_GRACE_SECONDS)
+                await floor_grace()
+
+    async def floor_grace():
+        """Laisse le message de la dernière personne à parler traverser le cortex. Finit dès
+        qu'il est là, ou si quelqu'un reprend la parole ; FLOOR_GRACE_SECONDS au plus."""
+        end = time.monotonic() + FLOOR_GRACE_SECONDS
+        while not floor and not last_word_arrived(inbox, *freed):
+            floor_changed.clear()
+            try:
+                await asyncio.wait_for(floor_changed.wait(), max(0.0, end - time.monotonic()))
+            except asyncio.TimeoutError:
+                return
 
     async def history_add(role: str, content, ack: bool = False):
         """Écrit un message dans l'historique. `ack` attend que l'hippocampe l'ait écrit :
@@ -325,6 +353,40 @@ async def main():
             "prompt": item.get("prompt", ""), "correlation_id": corr, "n_history": 20,
         }).encode())
         return await asyncio.wait_for(future, timeout=0.5)
+
+    async def next_context() -> dict:
+        """L'historique que le prochain tour lira, pour la préchauffe. Le prompt vide fait
+        sauter le RAG à l'hippocampe."""
+        corr = CORRELATION_PREFIX + uuid.uuid4().hex
+        try:
+            return await rebuild_context({"correlation_id": corr, "prompt": ""})
+        finally:
+            pending_contexts.pop(corr, None)
+
+    warmer = CacheWarmer(
+        interface, prompt_builder, INFERENCE_SEMAPHORE, next_context,
+        settings=lambda: (MODEL, TEMPERATURE, TOP_P, tui_app.current_effort),
+        is_idle=lambda: not generating and not inbox and not drafts.alive,
+        enabled=LLM_CACHE_WARMUP,
+    )
+
+    async def open_stream(messages: list):
+        """La requête d'un tour : la même pour un tour normal et pour un brouillon."""
+        return await interface.get_stream(messages, MODEL, prompt_builder.tools_schema, TEMPERATURE,
+                                          TOP_P, tui_app.current_effort)
+
+    drafts = DraftTurns(
+        INFERENCE_SEMAPHORE, warmer, pending_contexts,
+        build=lambda data, context: build_turn_messages(prompt_builder, data, context),
+        open_stream=open_stream, enabled=LLM_DRAFT_TURNS,
+    )
+
+    async def reconnect():
+        await refresh_inference_connection()
+        warmer.invalidate()  # un serveur relancé a un cache vide
+        warmer.schedule()
+
+    tui_app.on_reconnect = reconnect
 
     async def get_context(item: dict, rebuild: bool) -> dict | None:
         corr = item["correlation_id"]
@@ -387,15 +449,27 @@ async def main():
     async def prompt_handler(msg):
         """Range le message et rend la main tout de suite. Le future du contexte existe dès
         l'arrivée : le `context.ready` d'un message qui attend n'est plus perdu."""
+        warmer.cancel()  # tout de suite : une préchauffe ne retarde jamais un tour
         data = json.loads(msg.data.decode())
         data.setdefault("correlation_id", "")
+        data["_arrived"] = time.monotonic()
         data["_context"] = pending_contexts[data["correlation_id"]] = asyncio.get_running_loop().create_future()
         data["_stale"] = busy
         inbox.append(data)
+        drafts.on_prompt(data, alone=len(inbox) == 1)  # un brouillon faux meurt avant le tour
         inbox_ready.set()
+        floor_changed.set()  # peut finir la marge de floor_grace
+
+    async def draft_handler(msg):
+        try:
+            data = json.loads(msg.data.decode())
+        except Exception as e:
+            logger.error(f"Erreur parsing cortex.prompt.draft: {e}")
+            return
+        drafts.offer(data, busy=busy, queued=bool(inbox), floor=floor, names=floor_names)
 
     async def inference_worker():
-        nonlocal busy, current_turn
+        nonlocal busy, current_turn, generating
         while True:
             await inbox_ready.wait()
             await wait_for_floor()
@@ -403,6 +477,9 @@ async def main():
             batch, inbox[:] = inbox[:], []
             skipped, latest = take_latest(batch)
             busy = True
+            generating = True
+            warmer.invalidate()
+            draft = None
             try:
                 for m in skipped:
                     logger.info(f"📥 Message sauté (corr={m['correlation_id'][:8]}...), écrit en mémoire sans réponse.")
@@ -411,53 +488,60 @@ async def main():
                         m.get("images", []), m.get("audio")), ack=True)
                 if latest is None:
                     logger.info("💤 Prompt proactif périmé jeté : un tour a eu lieu pendant l'attente.")
+                    generating = False
+                    warmer.schedule()  # l'arrivée de ce prompt a pu annuler une préchauffe
                     continue
                 turn_start = time.monotonic()
                 dest = channels.destination(channels.channel_of(latest), BROADCAST_OUTPUT)
                 DESTINATIONS[latest["correlation_id"]] = dest
                 current_turn = {"correlation_id": latest["correlation_id"], "destination": dest,
                                 "speaking": asyncio.Event(), "silent": asyncio.Event()}
-                context_data = await get_context(latest, rebuild=latest["_stale"] or bool(skipped))
-                if context_data is None:
+                # Un brouillon adopté porte son contexte et son flux : on n'attend pas le nôtre.
+                draft = await drafts.adopt(latest, skipped)
+                context_data = None
+                if draft is None:
+                    context_data = await get_context(latest, rebuild=latest["_stale"] or bool(skipped))
+                if draft is None and context_data is None:
                     await publish_fragment(0, "Il semblerait que j'ai des trous de mémoire...", True, turn_start, latest["correlation_id"])
                 else:
-                    await run_turn(latest, context_data, turn_start)
+                    await run_turn(latest, context_data, turn_start, draft)
+                # La réponse est écrite : on préchauffe pendant qu'elle est dite.
+                generating = False
+                warmer.schedule(WARMUP_AFTER_SPEECH_SECONDS if channels.is_spoken(dest) else 0.0)
                 await speech_finished(current_turn)
             except Exception as e:
                 logger.exception(f"Erreur du worker d'inférence: {e}")
             finally:
+                if draft is not None:
+                    await draft.aclose()  # sans effet si run_turn a déjà rendu le slot
                 if latest is not None:
                     DESTINATIONS.pop(latest["correlation_id"], None)
                 for m in batch:
                     if pending_contexts.get(m["correlation_id"]) is m["_context"]:
                         pending_contexts.pop(m["correlation_id"], None)
                 current_turn = None
+                generating = False
                 busy = False
                 if inbox:
                     inbox_ready.set()
 
-    async def run_turn(data: dict, context_data: dict, turn_start: float):
-        # L'étiquette du canal ([vocal], [écrit]) suit l'horodatage : la section <channels> du
-        # prompt système dit au LLM comment lire le message et comment répondre.
-        prompt = channels.tag(channels.origin_of(data)) + data.get("prompt", "")
-        images = data.get("images", [])
-        audio = data.get("audio", None)
+    async def run_turn(data: dict, context_data: dict | None, turn_start: float, draft: Draft | None = None):
+        """Un tour. Avec `draft`, les messages et le premier pas d'inférence viennent du
+        brouillon, et `context_data` n'est pas lu."""
+        if draft is None:
+            prompt, messages = build_turn_messages(prompt_builder, data, context_data)
+        else:
+            prompt, messages = draft.prompt, draft.messages
         correlation_id = data["correlation_id"]
-        history = context_data.get("history", [])
-        rag_results = context_data.get("rag_results", "")
-        context_summary = context_data.get("context_summary") or None
-        loop = asyncio.get_running_loop()
-
-        messages = prompt_builder.build(prompt, images, audio, history, context_summary, rag_results)
-        # Différé via call_soon (même thread/boucle) : le JSON dump + TextArea.load_text
-        # peuvent être coûteux avec des images/audio en base64, et ne doivent pas
-        # retarder l'appel à get_stream() qui suit (chemin critique du TTFT).
-        loop.call_soon(tui_app.update_messages, messages)
+        # Le panneau du prompt (tui_app.update_messages) se remplit à la FIN du tour : son JSON
+        # et sa coloration bloquent la boucle, et un call_soon passait avant le départ de la requête.
 
         # Log asynchrone du prompt utilisateur en tâche de fond
-        asyncio.create_task(history_add("user", prompt_builder.build_user_content_for_db(prompt, images, audio)))
+        asyncio.create_task(history_add("user", prompt_builder.build_user_content_for_db(
+            prompt, data.get("images", []), data.get("audio"))))
 
-        async with INFERENCE_SEMAPHORE:
+        # Un brouillon tient déjà le slot : le tour le reprend, sans le relâcher entre les deux.
+        async with (INFERENCE_SEMAPHORE if draft is None else draft.slot()):
             sequence = 0
             overall_response_fragments = []
             turn_count = 0
@@ -468,7 +552,10 @@ async def main():
                     # Le chrono part avant la requête : la clôture du raisonnement dit quand
                     # le premier mot devient possible, préfill compris.
                     trace = ReasoningTrace(time.monotonic())
-                    stream = await interface.get_stream(messages, MODEL, prompt_builder.tools_schema, TEMPERATURE, TOP_P, tui_app.current_effort)
+                    if draft is not None and turn_count == 1:
+                        stream = draft.stream()
+                    else:
+                        stream = await open_stream(messages)
 
                     tool_calls_dict = {}
                     collected_content = ""
@@ -549,10 +636,14 @@ async def main():
                         })
 
                         results = await execute_tool_calls(tool_calls, sequence, turn_start, correlation_id)
-                        if results is None: return # stay silent
+                        if results is None:  # stay silent
+                            # Contenu vide : l'hippocampe n'écrit rien, mais l'accusé garantit que
+                            # le message utilisateur est écrit quand la préchauffe relit l'historique.
+                            await history_add("assistant", "", ack=True)
+                            tui_app.update_messages(messages)
+                            return
 
                         messages.extend(results)
-                        loop.call_soon(tui_app.update_messages, messages)
 
                         # Historisation asynchrone en tâche de fond pour ne pas bloquer le tour de boucle
                         for r in results:
@@ -577,13 +668,23 @@ async def main():
             # couvre aussi le message utilisateur et les outils écrits plus tôt dans le tour.
             # Il part après le dernier fragment : il ne touche pas le TTFT de ce tour.
             await history_add("assistant", "".join(overall_response_fragments), ack=True)
+            tui_app.update_messages(messages)
 
+    await nc.subscribe("hippocampe.context.ready", cb=context_ready_handler)
+    logger.info("👂 Lobe Frontal abonné à hippocampe.context.ready")
     await nc.subscribe("io.voice.speak.start", cb=speech_handler(started=True))
     await nc.subscribe("io.voice.speak.end", cb=speech_handler(started=False))
     await nc.subscribe("io.user.voice.activity", cb=voice_activity_handler)
+    # Ces deux-là touchent à `warmer` : abonnés seulement maintenant qu'il existe.
+    await nc.subscribe("limbic.mood.update", cb=mood_update_handler)
+    logger.info("👂 Lobe Frontal abonné à limbic.mood.update")
+    await nc.subscribe("lobe.topic.generate", queue="lobe_workers", cb=topic_generate_handler)
+    logger.info("👂 Lobe Frontal abonné à lobe.topic.generate")
     worker_task = asyncio.create_task(inference_worker())  # gardé en vie : asyncio ne garde qu'une référence faible
+    await nc.subscribe("cortex.prompt.draft", queue="lobe_workers", cb=draft_handler)
     await nc.subscribe("cortex.prompt", queue="lobe_workers", cb=prompt_handler)
     logger.info("👂 Lobe Frontal prêt à foudroyer le TTFT.")
+    warmer.schedule()
     # Le TUI partage cette même boucle asyncio (docs/adr/0001) : les callbacks NATS
     # ci-dessus continuent de se déclencher normalement pendant que run_async() tourne.
     await tui_app.run_async()

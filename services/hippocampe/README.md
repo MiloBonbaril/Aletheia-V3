@@ -21,7 +21,7 @@ an empty prompt. Thus it does not pay the cost of an embedding search.
 ### Embeddings
 
 The encoder is **EmbeddingGemma 2** (`embeddinggemma-2-Q8_0.gguf`, 768 dimensions). A separate
-`llama-server --embedding` serves it on the CPU, on port 8082: the `llama-server-embed` entry of
+`llama-server --embedding` serves it on the GPU, on port 8082: the `llama-server-embed` entry of
 `services/terminal/services.toml`. `embedder.py` is the client. It adds the task prefixes of the
 model: `task: search result | query: ` before a query, `title: none | text: ` before a memory. See
 `docs/adr/0008-embeddinggemma-2-par-llama-server.md`.
@@ -44,6 +44,13 @@ python migrate_embeddings.py --from-dump data/export.json # from an export
 
 The script keeps the point IDs and skips the points that are already present. Run it again after
 each change of model or of prefix.
+
+### Qdrant transport
+
+At the start, the service tries the gRPC port of Qdrant. It uses gRPC when the port answers in 2 s.
+If not, it uses REST for all the life of the process, and it writes one line in the log. A search and
+a write have a time limit of 5 s. `migrate_embeddings.py`, `export_data.py` and `import_data.py` use
+REST.
 
 ## ⚙️ Configuration and start
 
@@ -72,7 +79,8 @@ The NATS address is `nats://localhost:4222` in the source code. The service does
 |---|---|---|
 | `POSTGRES_URL` | `postgresql+asyncpg://aletheia:aletheia_password@localhost:5432/hippocampe` | The full database URL. |
 | `QDRANT_URL` | `localhost` | The Qdrant host. |
-| `QDRANT_PORT` | `6333` | The Qdrant port. |
+| `QDRANT_PORT` | `6333` | The Qdrant REST port. |
+| `QDRANT_GRPC_PORT` | `6334` | The Qdrant gRPC port. |
 | `RAG_SCORE_THRESHOLD` | `0.75` | The minimum similarity score for a passive recall (`<recall>`). |
 | `RAG_ACTIVE_SCORE_THRESHOLD` | `0.3` | The minimum similarity score for `get_from_memory`. |
 | `RAG_COLLECTION` | `aletheia_memory_eg2_768` | The Qdrant collection. |

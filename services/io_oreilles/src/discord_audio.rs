@@ -10,7 +10,7 @@ use rubato::{
 use serde::Deserialize;
 use silero::{SampleRate, Session, StreamState};
 
-use crate::segmenter::{FrameOutcome, VadSegmenter};
+use crate::segmenter::{FrameOutcome, SegmentKind, VadSegmenter};
 
 const TARGET_SAMPLE_RATE: f64 = 16_000.0;
 const SOURCE_SAMPLE_RATE: f64 = 48_000.0;
@@ -66,15 +66,21 @@ impl SpeakerPipeline {
         })
     }
 
+    /// Change the pause length that gives a draft (see `segmenter::draft_silence_frames`).
+    pub fn draft_after(mut self, silence_frames: u32) -> Self {
+        self.segmenter = self.segmenter.draft_after(silence_frames);
+        self
+    }
+
     /// Feed a chunk of mono 48kHz samples. Returns `true` when the speech of this speaker
     /// became confirmed during the call (see `FrameOutcome::SpeechConfirmed`), and any audio
-    /// chunks (16kHz f32) that came out (normally 0 or 1 per call). The flag of a chunk is
-    /// `true` when the speaker has stopped, `false` for a forced cut in the middle of a long turn.
+    /// chunks (16kHz f32) that came out (normally 0 or 1 per call), each with its `SegmentKind`:
+    /// a draft during a pause, a forced cut in the middle of a long turn, or the end of the turn.
     pub fn push_mono_48k(
         &mut self,
         session: &mut Session,
         samples: &[f32],
-    ) -> (bool, Vec<(Vec<f32>, bool)>) {
+    ) -> (bool, Vec<(Vec<f32>, SegmentKind)>) {
         self.internal_buf.extend_from_slice(samples);
         let mut confirmed = false;
         let mut ended = Vec::new();
@@ -98,8 +104,9 @@ impl SpeakerPipeline {
             match session.infer_chunk(&mut self.stream_state, &frame) {
                 Ok(prob) => match self.segmenter.push_frame(&frame, prob) {
                     FrameOutcome::SpeechConfirmed => confirmed = true,
-                    FrameOutcome::SpeechEnded(segment) => ended.push((segment, true)),
-                    FrameOutcome::SpeechContinues(chunk) => ended.push((chunk, false)),
+                    FrameOutcome::SpeechEnded(segment) => ended.push((segment, SegmentKind::Final)),
+                    FrameOutcome::SpeechContinues(chunk) => ended.push((chunk, SegmentKind::Partial)),
+                    FrameOutcome::SpeechPaused(audio) => ended.push((audio, SegmentKind::Draft)),
                     FrameOutcome::SpeechDiscarded { speech_frames } => tracing::info!(
                         "Speech discarded: only {} speech frame(s) (~{} ms), below the minimum.",
                         speech_frames,
@@ -161,6 +168,25 @@ mod tests {
         let mut p = SpeakerPipeline::new().unwrap();
         speak(&mut p, 1);
         assert!(p.flush().is_none());
+    }
+
+    #[test]
+    fn flush_gives_the_same_segment_with_and_without_drafts() {
+        let mut with = SpeakerPipeline::new().unwrap();
+        let mut without = SpeakerPipeline::new().unwrap().draft_after(0);
+        speak(&mut with, 13);
+        speak(&mut without, 13);
+        assert_eq!(with.flush(), without.flush());
+    }
+
+    #[test]
+    fn draft_after_reaches_the_segmenter() {
+        let mut p = SpeakerPipeline::new().unwrap().draft_after(1);
+        speak(&mut p, 13);
+        assert!(matches!(
+            p.segmenter.push_frame(&[0.0; 512], 0.0),
+            FrameOutcome::SpeechPaused(_)
+        ));
     }
 
     #[test]

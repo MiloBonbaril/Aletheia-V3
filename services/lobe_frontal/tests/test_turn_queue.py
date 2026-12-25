@@ -3,7 +3,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from src.turn_queue import apply_voice_activity, is_for_turn, take_latest, voice_active
+from src.turn_queue import apply_voice_activity, is_for_turn, last_word_arrived, take_latest, voice_active
 
 
 def msg(name, source=None, stale=False):
@@ -77,3 +77,25 @@ def test_the_local_microphone_counts_as_one_speaker():
     assert floor == {""}
     apply_voice_activity(floor, {"speaking": False})
     assert floor == set()
+
+
+def voice(prompt, arrived, origin="voice", source=None):
+    return {"prompt": prompt, "origin": origin, "source": source, "_arrived": arrived}
+
+
+def test_the_floor_grace_ends_when_the_last_word_is_there():
+    assert not last_word_arrived([], 100.0, "Milo")
+    assert last_word_arrived([voice("Milo: salut", 100.001)], 100.0, "Milo")
+    # La boucle a traité le message juste avant la fin de parole.
+    assert last_word_arrived([voice("Milo: salut", 99.99)], 100.0, "Milo")
+    assert last_word_arrived([voice("Milo said (voice):", 100.001)], 100.0, "Milo")
+    assert last_word_arrived([voice("salut", 100.001)], 100.0, None)  # micro local
+
+
+def test_the_floor_grace_stays_for_any_other_message():
+    older = voice("Milo: avant", 98.0)
+    other = voice("Zoé: coucou", 100.001)
+    typed = voice("salut", 100.001, origin="text")
+    boredom = voice("ennui", 100.001, source="proactive")
+    assert not last_word_arrived([older, other, typed, boredom], 100.0, "Milo")
+    assert not last_word_arrived([typed, boredom], 100.0, None)

@@ -6,7 +6,12 @@ Le modèle est autorégressif (DualAR), au contraire de Kokoro qui rendait le fr
 entier en une passe. Le coût de synthèse est donc proportionnel à la durée parlée, et
 attendre la fin d'un fragment ferait exploser le time-to-first-audio. `stream_fragment`
 rend l'audio par tranches : la première est courte (elle fixe le TTFA), les suivantes
-grandissent (elles amortissent le surcoût fixe de chaque appel).
+grandissent (elles amortissent le coût du décodage cumulatif).
+
+La boucle de `generate()` est recopiée dans `_frames` : elle garde son état d'une tranche à
+l'autre, donc le prompt n'est prefillé qu'une fois par fragment. La partie constante du
+prompt (consigne et voix de référence) est prefillée une fois au démarrage ; chaque fragment
+ne recalcule que les `PREFILL_COLUMNS` dernières colonnes, dans un graphe CUDA.
 
 Trois optimisations sont nécessaires, pas décoratives. Sans elles le débit mesuré est
 RTF 2,2 — plus lent que le temps réel, donc inutilisable :
@@ -22,12 +27,17 @@ RTF 2,2 — plus lent que le temps réel, donc inutilisable :
 3. Les caches KV alloués une seule fois. `_setup_generation_caches` les réalloue à
    chaque appel de `generate()` ; les adresses bougent et les graphes CUDA capturés
    deviennent invalides à chaque chunk.
+
+Le prefill et le premier décodage passent en plus par un graphe CUDA capturé à la main
+(`_capture`) : en eager, 24 couches coûtent 20 ms quelle que soit la largeur, à cause du
+seul lancement des kernels. Le graphe rejoue les mêmes kernels, en 9 ms.
 """
 
 from __future__ import annotations
 
+import itertools
 import os
-from typing import Iterator, NamedTuple, Optional
+from typing import Callable, Iterable, Iterator, NamedTuple, Optional
 
 import numpy as np
 
@@ -48,6 +58,7 @@ os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 import torch
 import torch.nn.functional as F
+from torch.nn.attention import SDPBackend, sdpa_kernel
 from transformers import AutoModel, AutoProcessor
 
 MODEL_REPO = "Audio8/Audio8-TTS-Preview-0.6b"
@@ -66,8 +77,13 @@ TOP_P = float(os.getenv("A8_TOP_P", "0.9"))
 TOP_K = int(os.getenv("A8_TOP_K", "50"))
 MAX_FRAMES = int(os.getenv("A8_MAX_FRAMES", "512"))
 CHUNK_SCHEDULE = tuple(
-    int(part) for part in os.getenv("A8_CHUNK_SCHEDULE", "8,12,24,48,96").split(",") if part.strip()
+    int(part) for part in os.getenv("A8_CHUNK_SCHEDULE", "3,4,5,8,16,32,64").split(",") if part.strip()
 )
+# Largeur fixe du prefill d'un fragment : le texte et ses balises (environ 7 colonnes) doivent y
+# tenir, soit à peu près 300 caractères. Au-delà, prefill complet en eager (20 ms).
+PREFILL_COLUMNS = 96
+# `warmup` décode une fois chaque longueur jusqu'à celle-ci (voir `warmup`).
+WARM_DECODE_FRAMES = 68
 
 
 class Engine(NamedTuple):
@@ -80,6 +96,10 @@ class Engine(NamedTuple):
     reference_text: str
     sample_rate: int
     frame_samples: int
+    # Graphes CUDA ; `None` sans GPU (et sans voix de référence pour le prefill).
+    prefix_length: int = 0
+    prefill: Optional[Callable] = None
+    first_decode: Optional[Callable] = None
 
 
 def ensure_model() -> str:
@@ -100,8 +120,9 @@ def ensure_model() -> str:
 def _pin_generation_caches(model) -> None:
     """Alloue les caches KV une seule fois (voir le point 3 de l'en-tête).
 
-    Réutiliser le tampon est sûr : `generate()` réécrit les positions 0..prompt_width à
-    chaque appel, et `_causal_mask` masque tout ce qui dépasse le masque d'attention.
+    Réutiliser le tampon est sûr : une position est toujours réécrite avant d'être lue, et
+    `_causal_mask` masque tout ce qui dépasse le masque d'attention. Les positions de la
+    partie constante du prompt restent valables d'un fragment à l'autre.
     """
     allocate = model._setup_generation_caches
     state: dict = {}
@@ -190,6 +211,80 @@ def _compile_hot_loops(model) -> None:
     model._slow_step = slow_step
 
 
+def _capture(function: Callable, *examples: torch.Tensor) -> Callable:
+    """Capture `function` en graphe CUDA, pour des entrées de forme fixe.
+
+    Contrairement à `torch.compile`, le graphe rejoue les kernels de l'eager (prefill identique
+    au bit ; décodage de 2 frames : écart mesuré de 0,004 au plus sur les échantillons),
+    seul le coût de lancement en Python disparaît. (`torch.compile` à
+    largeur variable ou grande sur ces poids INT8 mesure 100 à 300 ms par prefill.)
+
+    Les tenseurs rendus sont les tampons du graphe : copiez-les avant le rejeu suivant.
+    """
+    buffers = [example.clone() for example in examples]
+    graph = torch.cuda.CUDAGraph()
+    with torch.inference_mode():
+        function(*buffers)  # initialisations paresseuses (cuDNN, cuBLAS) hors de la capture
+        with torch.cuda.graph(graph):
+            outputs = function(*buffers)
+
+    def replay(*inputs):
+        for buffer, value in zip(buffers, inputs):
+            buffer.copy_(value)
+        graph.replay()
+        return outputs
+
+    return replay
+
+
+def _common_columns(first: torch.Tensor, second: torch.Tensor) -> int:
+    """Nombre de colonnes identiques en tête de deux prompts [1, 11, T]."""
+    width = min(first.shape[-1], second.shape[-1])
+    same = (first[:, :, :width] == second[:, :, :width]).all(dim=1)[0]
+    return int(same.long().cumprod(0).sum())
+
+
+def _fits_prefill(width: int, prefix_length: int) -> bool:
+    """Vrai si les `PREFILL_COLUMNS` dernières colonnes couvrent tout ce qui n'est pas en cache."""
+    return PREFILL_COLUMNS <= width and width - PREFILL_COLUMNS <= prefix_length
+
+
+def _prepare_caches(model) -> None:
+    model._setup_generation_caches(1, model.config.max_seq_len, next(model.parameters()).dtype)
+
+
+def _capture_graphs(engine: Engine) -> Engine:
+    """Met en cache la partie constante du prompt et capture les graphes du premier chunk."""
+    model = engine.model
+    first = CHUNK_SCHEDULE[0]
+    codes = torch.zeros(
+        (1, model.config.num_codebooks, first), dtype=torch.long, device=model.device
+    )
+    decode = _capture(engine.codec.decode, codes)
+    engine = engine._replace(first_decode=decode)
+
+    if engine.reference_codes is None:
+        return engine
+    # Deux textes qui diffèrent dès le premier token : leur début commun est la partie constante.
+    (prompt, mask), (other, _) = _prompt(engine, "Oui."), _prompt(engine, "Non.")
+    width = prompt.shape[-1]
+    if width < PREFILL_COLUMNS:
+        return engine
+    _prepare_caches(model)
+    positions = torch.arange(width, device=model.device)
+    position_ids = mask.cumsum(-1).sub(1).clamp_min(0)
+    with torch.inference_mode():
+        model._slow_step(prompt, positions, position_ids, mask)  # remplit le cache du préfixe
+    prefill = _capture(
+        model._slow_step,
+        prompt[:, :, -PREFILL_COLUMNS:],
+        positions[-PREFILL_COLUMNS:],
+        position_ids[:, -PREFILL_COLUMNS:],
+        F.pad(mask, (0, model.config.max_seq_len - width)),
+    )
+    return engine._replace(prefill=prefill, prefix_length=_common_columns(prompt, other))
+
+
 def _encode_reference(model, processor, wav_path: str, text: str) -> np.ndarray:
     """Encode le wav de référence en codes une fois pour toutes.
 
@@ -268,7 +363,7 @@ def build_engine() -> Engine:
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
 
-    return Engine(
+    engine = Engine(
         model=model,
         processor=processor,
         codec=codec,
@@ -277,6 +372,7 @@ def build_engine() -> Engine:
         sample_rate=model.config.codec_sample_rate,
         frame_samples=model.config.codec_frame_size,
     )
+    return _capture_graphs(engine) if torch.cuda.is_available() else engine
 
 
 def _decode(engine: Engine, codes: torch.Tensor) -> torch.Tensor:
@@ -286,6 +382,8 @@ def _decode(engine: Engine, codes: torch.Tensor) -> torch.Tensor:
     (bfloat16) à chaque appel. Le type du codec se choisit une fois, dans `build_engine`.
     """
     with torch.inference_mode():
+        if engine.first_decode is not None and codes.shape[-1] == CHUNK_SCHEDULE[0]:
+            return engine.first_decode(codes)[0, 0].float()  # `.float()` copie le tampon
         return engine.codec.decode(codes)[0, 0].float()
 
 
@@ -300,14 +398,89 @@ def _prompt(engine: Engine, text: str):
         return engine.model._prepare_prompt(**features)
 
 
+def _prefill(engine: Engine, prompt: torch.Tensor, mask: torch.Tensor):
+    """Remplit le cache KV pour ce prompt ; rend les logits et l'état de la dernière colonne."""
+    model = engine.model
+    width = prompt.shape[-1]
+    positions = torch.arange(width, device=prompt.device)
+    position_ids = mask.cumsum(-1).sub(1).clamp_min(0)
+    if engine.prefill is None or not _fits_prefill(width, engine.prefix_length):
+        return model._slow_step(prompt, positions, position_ids, mask)
+    # On recalcule toujours `PREFILL_COLUMNS` colonnes, même si une partie est déjà en cache :
+    # la forme reste fixe, et ces colonnes-là retrouvent la même valeur.
+    logits, hidden = engine.prefill(
+        prompt[:, :, -PREFILL_COLUMNS:],
+        positions[-PREFILL_COLUMNS:],
+        position_ids[:, -PREFILL_COLUMNS:],
+        F.pad(mask, (0, model.config.max_seq_len - width)),
+    )
+    return logits.clone(), hidden.clone()
+
+
+@torch.inference_mode()
+def _frames(
+    engine: Engine, prompt: torch.Tensor, mask: torch.Tensor, generator=None
+) -> Iterator[torch.Tensor]:
+    """La boucle de `ArkttsModel.generate`, recopiée, qui rend une frame [1, 10] à la fois.
+
+    Mêmes tirages dans le même ordre : avec la même graine et le même prefill, les codes sont
+    ceux de `generate()` en un seul appel (`python engine.py` le vérifie). L'état (cache KV,
+    fenêtre RAS) survit entre deux tranches. L'étape suivante n'est calculée qu'à la demande,
+    donc une tranche part au décodage sans attendre la frame d'après.
+    """
+    model = engine.model
+    width = prompt.shape[-1]
+    if width >= model.config.max_seq_len:
+        raise ValueError(f"Prompt length {width} must be smaller than {model.config.max_seq_len}")
+    _prepare_caches(model)
+    logits, hidden = _prefill(engine, prompt, mask)
+    length = mask.sum(-1)
+    processors = model._as_processor_list(None)
+    previous = None
+    for step in range(min(MAX_FRAMES, model.config.max_seq_len - width)):
+        semantic = model._sample_semantic(
+            prompt[:, 0], logits, processors, TOP_K, TOP_P, TEMPERATURE, previous, True, generator
+        )
+        codebooks = model._generate_codebooks(
+            hidden, semantic, processors, TOP_K, TOP_P, TEMPERATURE, True, generator
+        )
+        ended = int(semantic) == model.config.eos_token_id
+        if previous is None:
+            previous = torch.zeros(
+                (1, model.config.ras_window_size), dtype=torch.long, device=prompt.device
+            )
+        else:
+            previous = previous.roll(-1, dims=1)
+            previous[:, -1] = semantic
+        if ended:
+            return
+        yield codebooks
+
+        column = torch.cat((semantic[:, None], codebooks), dim=1).unsqueeze(-1)
+        mask = torch.cat((mask, mask.new_ones((1, 1))), dim=1)
+        with sdpa_kernel(SDPBackend.MATH):
+            logits, hidden = model._slow_step(
+                column,
+                torch.tensor([width + step], device=prompt.device),
+                (length + step)[:, None],
+                mask,
+            )
+
+
+def _chunks(frames: Iterable, schedule: tuple) -> Iterator[list]:
+    """Groupe les frames selon la cadence ; la dernière taille sert pour toute la suite."""
+    frames = iter(frames)
+    for step in itertools.count():
+        budget = schedule[min(step, len(schedule) - 1)]
+        chunk = list(itertools.islice(frames, budget))
+        if chunk:
+            yield chunk
+        if len(chunk) < budget:
+            return
+
+
 def stream_fragment(engine: Engine, text: str) -> Iterator[np.ndarray]:
     """Rend l'audio d'un fragment par tranches, dès que chaque tranche est prête.
-
-    La génération reprend en réinjectant les codes déjà produits dans `input_ids`, la
-    forme d'entrée directe que `generate()` accepte. Le prompt est donc re-prefillé à
-    chaque chunk. C'est du travail redondant (le cache KV contient déjà le résultat),
-    mais le supprimer demanderait de réécrire `generate()`, et la cadence croissante le
-    ramène à quatre ou cinq prefills par fragment.
 
     ponytail: le décodage est cumulatif — on redécode tout depuis la frame 0 et on
     n'émet que la queue nouvelle. Le codec est entièrement causal (`ArkttsCausalConv1d`,
@@ -317,60 +490,88 @@ def stream_fragment(engine: Engine, text: str) -> Iterator[np.ndarray]:
     de décoder une fenêtre glissante avec le champ réceptif du décodeur en contexte
     gauche, plutôt que tout l'historique.
     """
-    model = engine.model
-    semantic_begin = model.config.semantic_begin_id
     prompt, mask = _prompt(engine, text)
-
-    codes = None
+    frames = []
     emitted = 0
-    step = 0
-    while True:
-        budget = CHUNK_SCHEDULE[min(step, len(CHUNK_SCHEDULE) - 1)]
-        step += 1
-        with torch.inference_mode():
-            output = model.generate(
-                input_ids=prompt,
-                attention_mask=mask,
-                max_new_tokens=budget,
-                do_sample=True,
-                temperature=TEMPERATURE,
-                top_p=TOP_P,
-                top_k=TOP_K,
-                return_dict_in_generate=True,
-            )
-        fresh = output.codes
-        if fresh.shape[-1] == 0:
-            return
-
-        codes = fresh if codes is None else torch.cat((codes, fresh), dim=-1)
-        waveform = _decode(engine, codes)
+    for chunk in _chunks(_frames(engine, prompt, mask), CHUNK_SCHEDULE):
+        frames += chunk
+        waveform = _decode(engine, torch.stack(frames, dim=2))
         if waveform.numel() > emitted:
             yield waveform[emitted:].cpu().numpy().astype(np.float32)
             emitted = waveform.numel()
 
-        if bool(output.finished.all()) or codes.shape[-1] >= MAX_FRAMES:
-            return
-
-        # Colonne de reprise : ligne 0 = token sémantique, lignes 1..10 = codebooks.
-        # C'est la disposition que `_prepare_prompt` construit pour les codes de
-        # référence, et celle que la boucle interne de `generate()` réinjecte.
-        column = torch.cat((fresh[:, :1] + semantic_begin, fresh), dim=1)
-        prompt = torch.cat((prompt, column), dim=2)
-        mask = torch.cat(
-            (mask, torch.ones(1, fresh.shape[-1], dtype=mask.dtype, device=mask.device)), dim=1
-        )
-
 
 def warmup(engine: Engine) -> None:
-    """Force la compilation et la capture des graphes avant le premier vrai fragment."""
+    """Force la compilation et la capture des graphes avant le premier vrai fragment.
+
+    cuDNN paie aussi environ 20 ms à la première rencontre de chaque longueur décodée. Les
+    longueurs des premières tranches (et des fragments courts) sont donc décodées ici.
+    """
     for _ in stream_fragment(engine, "Bonjour."):
         pass
+    codebooks = engine.model.config.num_codebooks
+    for length in range(1, WARM_DECODE_FRAMES + 1):
+        _decode(engine, torch.zeros((1, codebooks, length), dtype=torch.long, device=engine.model.device))
+
+
+def _check_equivalence(engine: Engine, texts: list, frames: int = 96) -> None:
+    """La boucle recopiée contre `model.generate`, puis le prefill en cache contre le complet."""
+    model = engine.model
+    full = engine._replace(prefill=None)
+    semantic = slice(model.config.semantic_begin_id, model.config.semantic_end_id + 1)
+
+    def seeded(seed: int):
+        return torch.Generator(device=model.device).manual_seed(seed)
+
+    def codes(source: Engine, prompt, mask, seed: int) -> torch.Tensor:
+        return torch.stack(
+            list(itertools.islice(_frames(source, prompt, mask, seeded(seed)), frames)), dim=2
+        )
+
+    worst = 0.0
+    top1 = first = whole = same_frames = total_frames = 0
+    cases = [(text, seed) for text in texts for seed in (1, 2, 3)]
+    for text, seed in cases:
+        prompt, mask = _prompt(engine, text)
+        reference = model.generate(
+            input_ids=prompt, attention_mask=mask, max_new_tokens=frames, do_sample=True,
+            temperature=TEMPERATURE, top_p=TOP_P, top_k=TOP_K, generator=seeded(seed),
+        )
+        ours = codes(full, prompt, mask, seed)
+        assert torch.equal(reference, ours), f"boucle différente de generate(): {text!r} graine {seed}"
+
+        _prepare_caches(model)
+        with torch.inference_mode():
+            expected = _prefill(full, prompt, mask)[0].float()
+            actual = _prefill(engine, prompt, mask)[0].float()
+        worst = max(worst, (expected[:, semantic] - actual[:, semantic]).abs().max().item())
+        top1 += int(expected.argmax() == actual.argmax())
+        samples = [
+            model._sample_semantic(
+                prompt[:, 0], logits, model._as_processor_list(None), TOP_K, TOP_P, TEMPERATURE,
+                None, True, seeded(seed),
+            )
+            for logits in (expected, actual)
+        ]
+        first += int(torch.equal(*samples))
+
+        cached = codes(engine, prompt, mask, seed)
+        length = min(cached.shape[-1], ours.shape[-1])
+        differs = (cached[..., :length] != ours[..., :length]).any(dim=1)[0]
+        same_frames += int((differs.long().cumsum(0) == 0).sum())
+        total_frames += ours.shape[-1]
+        whole += int(cached.shape == ours.shape and torch.equal(cached, ours))
+
+    count = len(cases)
+    print(f"✅ Boucle = generate() avec prefill complet : {count}/{count} identiques.")
+    print(f"ℹ️ Prefill en cache contre complet : écart max des logits sémantiques {worst:.3f} ; "
+          f"top-1 {top1}/{count} ; premier tirage {first}/{count} ; fragments identiques "
+          f"{whole}/{count} ; frames identiques avant divergence {same_frames}/{total_frames}.")
 
 
 if __name__ == "__main__":
-    # Auto-vérification : la reprise par chunk doit produire un signal continu, et la
-    # cadence doit tenir le temps réel (chaque tranche arrive avant que la précédente
-    # ait fini de jouer).
+    # Auto-vérification GPU : mêmes codes que `generate()`, cache du préfixe intact, signal
+    # continu aux raccords, et chaque tranche prête avant la fin de la précédente.
     import time
 
     engine = build_engine()
@@ -379,29 +580,52 @@ if __name__ == "__main__":
     warmup(engine)
     print(f"   {time.perf_counter() - started:.1f}s")
 
-    text = "Salut tout le monde, je teste ma nouvelle voix de synthese, et j'espere qu'elle vous plaira."
-    started = time.perf_counter()
-    pieces, marks = [], []
-    for chunk in stream_fragment(engine, text):
-        marks.append((time.perf_counter() - started, len(chunk) / engine.sample_rate))
-        pieces.append(chunk)
-    total = time.perf_counter() - started
-    audio = np.concatenate(pieces)
-    duration = len(audio) / engine.sample_rate
+    texts = [
+        "Oui.",
+        "Salut tout le monde !",
+        "Aujourd'hui je vais vous montrer un tout nouveau tour de magie.",
+        "Salut tout le monde, je teste ma nouvelle voix de synthese, et j'espere qu'elle vous plaira.",
+    ]
+    cache = [layer.attention.kv_cache for layer in engine.model.layers] if engine.prefill else []
+    # Les colonnes que le prefill à largeur fixe ne réécrit jamais, même pour le texte le plus court.
+    untouched = max(0, _prompt(engine, "A")[0].shape[-1] - PREFILL_COLUMNS)
+    primed = [(c.keys[:, :, :untouched].clone(), c.values[:, :, :untouched].clone()) for c in cache]
 
-    print(f"\nTTFA {marks[0][0] * 1000:.0f} ms | audio {duration:.2f}s | total {total:.2f}s "
-          f"| RTF {total / duration:.3f} | {len(marks)} chunks")
-    played = marks[0][0]
-    for index, (arrival, length) in enumerate(marks):
-        margin = played - arrival
-        print(f"  chunk {index}: arrive à {arrival * 1000:6.0f} ms, "
-              f"+{length * 1000:6.0f} ms d'audio, marge {margin * 1000:+6.0f} ms")
-        assert index == 0 or margin > 0, f"sous-alimentation du buffer au chunk {index}"
-        played += length
+    for text in texts:
+        for chunk in stream_fragment(engine, text):
+            pass
+    for c, (keys, values) in zip(cache, primed):
+        assert torch.equal(c.keys[:, :, :untouched], keys), "cache du préfixe modifié"
+        assert torch.equal(c.values[:, :, :untouched], values), "cache du préfixe modifié"
+    if cache:
+        print(f"✅ Cache du préfixe intact sur {untouched} colonnes.")
 
-    assert duration > 1.0, "audio trop court"
-    assert np.abs(audio).max() < 1.01, "signal saturé"
-    # Un raccord raté s'entend comme un clic : discontinuité brutale entre deux samples.
-    jumps = np.abs(np.diff(audio))
-    assert jumps.max() < 0.35, f"discontinuité suspecte dans le signal : {jumps.max():.3f}"
-    print(f"\nOK — saut max entre deux samples {jumps.max():.4f}, RTF {total / duration:.3f}")
+    if torch.cuda.is_available():
+        _check_equivalence(engine, texts)
+
+    # Raccords : le signal streamé contre un décodage des mêmes codes en une seule fois.
+    prompt, mask = _prompt(engine, texts[-1])
+    frames = list(_frames(engine, prompt, mask))
+    pieces, length = [], 0
+    for chunk in _chunks(frames, CHUNK_SCHEDULE):
+        length += len(chunk)
+        waveform = _decode(engine, torch.stack(frames[:length], dim=2))
+        pieces.append(waveform[sum(p.numel() for p in pieces):])
+    gap = (torch.cat(pieces) - _decode(engine, torch.stack(frames, dim=2))).abs().max().item()
+    print(f"✅ Raccords : écart max avec un décodage en une fois {gap:.4f}.")
+    assert gap < 0.1, "discontinuité aux raccords"
+
+    worst_margin, first_audio = float("inf"), []
+    for text in texts * 5:
+        started = time.perf_counter()
+        marks = []
+        for chunk in stream_fragment(engine, text):
+            marks.append((time.perf_counter() - started, len(chunk) / engine.sample_rate))
+        first_audio.append(marks[0][0])
+        played = marks[0][0] + marks[0][1]
+        for arrival, duration in marks[1:]:
+            worst_margin = min(worst_margin, played - arrival)
+            played = max(played, arrival) + duration
+    print(f"TTFA médian {np.median(first_audio) * 1000:.0f} ms, max {max(first_audio) * 1000:.0f} ms ; "
+          f"marge minimale {worst_margin * 1000:+.0f} ms sur {len(first_audio)} fragments.")
+    assert worst_margin > 0, "sous-alimentation du buffer"

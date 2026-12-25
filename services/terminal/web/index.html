@@ -1,13 +1,28 @@
 <!doctype html>
-<html lang="fr">
+<html lang="fr" data-theme="light">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Aletheia · terminal</title>
-  <link rel="stylesheet" href="/web/style.css">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#fff7ec">
+  <title>Aletheia, terminal</title>
+  <link rel="icon" href="/web/brand/favicon.svg" type="image/svg+xml">
+  <link rel="preload" href="/web/fonts/inter-latin.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="/web/fonts/jost-latin.woff2" as="font" type="font/woff2" crossorigin>
+  <!-- Before the style sheet, and not a module: the theme is set before the first
+       paint, thus a dark console never flashes in light. theme.js does the rest. -->
+  <script>
+    (function () {
+      var pref = "system";
+      try { pref = localStorage.getItem("terminal.theme") || pref; } catch (e) { /* private window */ }
+      var dark = pref === "dark" || (pref !== "light" && matchMedia("(prefers-color-scheme: dark)").matches);
+      document.documentElement.dataset.theme = dark ? "dark" : "light";
+    })();
+  </script>
+  <!-- ?v= : the browser can keep an old file in its cache. Change it with a large rework. -->
+  <link rel="stylesheet" href="/web/style.css?v=2">
 </head>
 <body>
   <div id="app"></div>
-  <script type="module" src="/web/app.js"></script>
+  <script type="module" src="/web/app.js?v=2"></script>
 </body>
 </html>

@@ -29,6 +29,29 @@ def apply_voice_activity(floor: set[str], event: dict) -> None:
         floor.discard(speaker)
 
 
+# Le message de la dernière personne à parler passe par le cortex (~1 ms) : il suit normalement
+# la fin de parole, mais la boucle peut traiter les deux dans l'autre ordre.
+FREED_MARGIN_SECONDS = 0.05
+
+
+def last_word_arrived(inbox: list[dict], freed_at: float, speaker: str | None) -> bool:
+    """Le message de la personne qui vient de libérer la parole est-il dans la file ? Si oui,
+    la marge après la parole libre n'a plus de raison d'être.
+
+    `speaker` est le pseudo de son `io.user.voice.activity`, que le cortex met devant la
+    transcription ; None pour le micro local. Seul un message vocal compte : un message écrit
+    arrivé pendant la marge ne dit rien de la transcription attendue. `_arrived` est la date
+    d'arrivée que prompt_handler pose."""
+    prefixes = (f"{speaker}: ", f"{speaker} said (voice):")
+    return any(
+        m.get("_arrived", 0.0) >= freed_at - FREED_MARGIN_SECONDS
+        and not m.get("source")
+        and (m.get("origin") or m.get("channel")) == "voice"
+        and (speaker is None or m.get("prompt", "").startswith(prefixes))
+        for m in inbox
+    )
+
+
 def take_latest(batch: list[dict]) -> tuple[list[dict], dict | None]:
     """Sépare la file en (messages à écrire en mémoire sans réponse, message à répondre).
 

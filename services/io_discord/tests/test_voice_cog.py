@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import json
 import logging
 import os
@@ -28,7 +29,10 @@ class FakeVoiceClient:
         return self._connected
 
     def play(self, source, after=None):
-        self.played.append(source)
+        frames = []
+        while (frame := source.read()):
+            frames.append(frame)
+        self.played.append(frames)
         if after:
             after(None)
 
@@ -60,77 +64,129 @@ def make_cog(vc):
     cog.logger = logging.getLogger("test.voice")
     cog.bot = FakeBot(FakeGuild(vc))
     cog.speak_queue = asyncio.Queue()
+    cog.speech = None
     cog.nc = FakeNC()
     return cog
 
 
-def test_on_speak_audio_queues_decoded_audio():
+START, END = "io.voice.speak.start", "io.voice.speak.end"
+
+
+def chunk(index, *, pcm=b"", final=False, last=False, sequence=0):
+    return FakeMsg({
+        "sequence": sequence, "chunk": index, "pcm": base64.b64encode(pcm).decode(),
+        "sample_rate": 44100, "is_final": final, "is_last": last, "text": "Salut.",
+        "correlation_id": "c1",
+    })
+
+
+SOUND = b"\x10\x27" * 4410  # 100 ms
+
+
+async def _drain(cog):
+    task = asyncio.ensure_future(cog._playback_loop())
+    await asyncio.wait_for(cog.speak_queue.join(), timeout=1)
+    await asyncio.sleep(0.01)  # laisse partir les publications programmées
+    task.cancel()
+
+
+def subjects(cog):
+    return [subject for subject, _ in cog.nc.published]
+
+
+def test_one_stream_is_queued_for_a_whole_answer():
     async def scenario():
         cog = make_cog(FakeVoiceClient(connected=True))
-        await cog._on_speak_audio(FakeMsg({"audio": "AQI=", "sequence": 1}))
-        assert cog.speak_queue.get_nowait() == (b"\x01\x02", {"audio": "AQI=", "sequence": 1})
+        await cog._on_speak_chunk(chunk(0, pcm=SOUND))
+        await cog._on_speak_chunk(chunk(1, final=True))
+        await cog._on_speak_chunk(chunk(0, pcm=SOUND, sequence=1, last=True))
+        assert cog.speak_queue.qsize() == 1
 
     asyncio.run(scenario())
 
 
-def test_on_speak_audio_ignores_silence_fragment():
+def test_failed_fragment_in_the_middle_of_an_answer_is_ignored():
     async def scenario():
         cog = make_cog(FakeVoiceClient(connected=True))
-        await cog._on_speak_audio(FakeMsg({"sequence": 1, "is_last": False}))
+        await cog._on_speak_chunk(chunk(0, final=True))
         assert cog.speak_queue.empty()
 
     asyncio.run(scenario())
 
 
-def test_on_speak_audio_keeps_an_empty_last_fragment():
-    """La fin d'une réponse arrive souvent sans audio : elle doit quand même passer, sinon
-    `io.voice.speak.end` ne part jamais et le lobe_frontal attend son plafond."""
-    async def scenario():
-        cog = make_cog(FakeVoiceClient(connected=True))
-        await cog._on_speak_audio(FakeMsg({"sequence": 3, "audio": "", "is_last": True}))
-        assert cog.speak_queue.get_nowait() == (None, {"sequence": 3, "audio": "", "is_last": True})
-
-    asyncio.run(scenario())
-
-
-async def _drain_one(cog):
-    task = asyncio.ensure_future(cog._playback_loop())
-    await asyncio.wait_for(cog.speak_queue.join(), timeout=1)
-    task.cancel()
-
-
-def test_playback_loop_plays_into_connected_voice_client(monkeypatch):
-    monkeypatch.setattr(
-        voice_cog.discord, "FFmpegPCMAudio", lambda source, pipe: source.read()
-    )
-
+def test_playback_loop_plays_into_connected_voice_client():
     async def scenario():
         vc = FakeVoiceClient(connected=True)
         cog = make_cog(vc)
-        cog.speak_queue.put_nowait((b"wav-bytes", {"sequence": 2, "text": "Salut.", "correlation_id": "c1"}))
-        await _drain_one(cog)
-        assert vc.played == [b"wav-bytes"]
-        assert cog.nc.published == [
-            ("io.voice.speak.start", {"sequence": 2, "is_last": False, "correlation_id": "c1", "text": "Salut."}),
-            ("io.voice.speak.end", {"sequence": 2, "is_last": False, "correlation_id": "c1"}),
-        ]
+        await cog._on_speak_chunk(chunk(0, pcm=SOUND, last=True))
+        await cog._on_speak_chunk(chunk(1, final=True, last=True))
+        await _drain(cog)
+        assert len(vc.played) == 1 and len(vc.played[0]) == 5
+        common = {"sequence": 0, "is_last": True, "correlation_id": "c1"}
+        assert cog.nc.published == [(START, {**common, "text": "Salut."}), (END, common)]
 
     asyncio.run(scenario())
 
 
-def test_playback_loop_drops_audio_when_not_connected(monkeypatch):
-    monkeypatch.setattr(
-        voice_cog.discord, "FFmpegPCMAudio", lambda source, pipe: source.read()
-    )
-
+def test_playback_loop_drops_audio_when_not_connected():
     async def scenario():
         vc = FakeVoiceClient(connected=False)
         cog = make_cog(vc)
-        cog.speak_queue.put_nowait((b"wav-bytes", {"sequence": 0, "is_last": True}))
-        await _drain_one(cog)
-        assert vc.played == []
+        await cog._on_speak_chunk(chunk(0, pcm=SOUND, last=True))
+        await _drain(cog)
+        await cog._on_speak_chunk(chunk(1, pcm=SOUND, last=True))  # reste du fragment jeté
+        await cog._on_speak_chunk(chunk(2, final=True, last=True))
+        await asyncio.sleep(0.01)
+        assert vc.played == [] and cog.speak_queue.empty()
         # Rien n'est joué, mais la fin part quand même : le lobe_frontal l'attend.
-        assert [subject for subject, _ in cog.nc.published] == ["io.voice.speak.start", "io.voice.speak.end"]
+        assert subjects(cog) == [START, END]
         assert cog.nc.published[-1][1]["is_last"] is True
 
     asyncio.run(scenario())
+
+
+def test_empty_last_marker_ends_the_answer_without_opening_the_player():
+    async def scenario():
+        vc = FakeVoiceClient(connected=True)
+        cog = make_cog(vc)
+        await cog._on_speak_chunk(chunk(0, final=True, last=True, sequence=3))
+        await _drain(cog)
+        assert vc.played == []
+        assert subjects(cog) == [START, END]
+
+    asyncio.run(scenario())
+
+
+def test_end_is_published_when_play_raises():
+    class BrokenVoiceClient(FakeVoiceClient):
+        def play(self, source, after=None):
+            raise RuntimeError("Not connected to voice.")
+
+    async def scenario():
+        cog = make_cog(BrokenVoiceClient(connected=True))
+        await cog._on_speak_chunk(chunk(0, pcm=SOUND, last=True))
+        await _drain(cog)
+        assert subjects(cog) == [START, END]
+
+    asyncio.run(scenario())
+
+
+def test_end_is_published_when_the_voice_client_stops_in_the_middle():
+    class LeavingVoiceClient(FakeVoiceClient):
+        def play(self, source, after=None):
+            source.read()  # une trame, puis /voice leave
+            after(None)
+
+    async def scenario():
+        cog = make_cog(LeavingVoiceClient(connected=True))
+        await cog._on_speak_chunk(chunk(0, pcm=SOUND, last=True))
+        await _drain(cog)
+        assert subjects(cog) == [START, END]
+
+    asyncio.run(scenario())
+
+
+def test_speech_source_is_raw_pcm():
+    source = voice_cog._SpeechSource(voice_cog.SpeechStream(lambda *_: None))
+    assert isinstance(source, voice_cog.discord.AudioSource)
+    assert source.is_opus() is False

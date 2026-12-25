@@ -168,7 +168,6 @@ class OpenAIInterface:
         # passe au template), mais l'interrupteur que tous les templates lisent est
         # chat_template_kwargs.enable_thinking : on le dérive donc nous-mêmes de
         # reasoning_effort. Les pensées arrivent dans delta.reasoning_content.
-        enable_thinking = str(reasoning_effort).strip().lower() != "none"
         return await self.openai_client.chat.completions.create(
             messages=messages,
             model=model,
@@ -177,8 +176,45 @@ class OpenAIInterface:
             temperature=temperature,
             top_p=top_p,
             reasoning_effort=reasoning_effort,
-            extra_body={"chat_template_kwargs": {"enable_thinking": enable_thinking}}
+            extra_body={"chat_template_kwargs": self._template_kwargs(reasoning_effort)}
         )
+
+    # ── Préchauffe du cache (src/cache_warmer.py) ──
+    # Appels HTTP bruts : /apply-template et /completion n'existent pas dans le SDK. Annuler la
+    # tâche qui les attend ferme la connexion, et llama-server libère alors son slot.
+
+    @staticmethod
+    def _template_kwargs(reasoning_effort) -> dict:
+        return {"enable_thinking": str(reasoning_effort).strip().lower() != "none"}
+
+    def chat_body(self, messages: list, model, tools, temperature, top_p, reasoning_effort) -> dict:
+        """Le corps JSON d'un tour, comme get_stream l'envoie : le serveur doit rendre le même
+        prompt, sinon la préchauffe ne sert à rien."""
+        body = {"messages": messages, "model": model, "temperature": temperature, "top_p": top_p,
+                "reasoning_effort": reasoning_effort,
+                "chat_template_kwargs": self._template_kwargs(reasoning_effort)}
+        if tools:
+            body["tools"] = tools
+        return body
+
+    async def _post(self, path: str, body: dict) -> dict:
+        # Les routes propres à llama-server vivent à la racine, pas sous /v1.
+        root = str(self.openai_client.base_url).rstrip("/").removesuffix("/v1")
+        response = await self.openai_client._client.post(root + path, json=body)
+        response.raise_for_status()
+        return response.json()
+
+    async def apply_template(self, body: dict) -> str:
+        """Le prompt brut que le template de chat du modèle tire de ces messages."""
+        return (await self._post("/apply-template", body))["prompt"]
+
+    async def prefill(self, prompt: str) -> dict:
+        """Fait traiter un prompt brut sans rien générer : le serveur pose un checkpoint à sa fin."""
+        return await self._post("/completion", {"prompt": prompt, "n_predict": 0, "cache_prompt": True})
+
+    async def warm_chat(self, body: dict) -> dict:
+        """Le même tour, arrêté au premier token."""
+        return await self._post("/v1/chat/completions", {**body, "stream": False, "max_tokens": 1})
 
 
 def _self_check():

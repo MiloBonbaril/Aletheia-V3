@@ -69,6 +69,27 @@ transcript when the name is present.
   }
   ```
 
+#### `io.user.speak.draft`
+
+The `io_oreilles` service publishes this topic during a pause of an open turn of speech. It holds the
+text of the turn so far. The subscriber is the cortex. The pipeline can prepare the answer before the
+turn ends. The end-of-turn rule and `io.user.speak` do not change.
+
+- **Payload (JSON):** the same shape as `io.user.speak`.
+  ```json
+  {
+    "text": "Text of the turn so far",
+    "speaker": "Milo (optional, only in --discord mode)"
+  }
+  ```
+- One draft comes after each pause of `STT_DRAFT_SILENCE_MS` (192 ms by default). `0` disables the
+  drafts.
+- The delivery is best effort. The service drops a draft when a segment waits for transcription. A
+  turn can have no draft.
+- The text of a draft can differ from the final text.
+- Do not use a draft as a user message. Do not write it to the history.
+- A draft publishes no `io.user.voice.activity`. The RAW mode publishes no draft.
+
 #### `io.user.speak.raw`
 
 The `io_oreilles` service publishes this topic only in RAW mode (`RAW_AUDIO=true`). The audio goes
@@ -202,10 +223,42 @@ The inference order. The cortex sends it to the lobe_frontal.
   in all cases.
 - **The floor.** When the queue is free and a message waits, the lobe_frontal waits for the free
   floor (`io.user.voice.activity`) before it takes the waiting messages. When the floor becomes
-  free, it waits 200 ms more, for the message of the last speaker to come through the cortex.
+  free, it waits 200 ms at most, for the message of the last speaker to come through the cortex.
+  It stops this wait when that message arrives (the `cortex.prompt` of a voice message that starts
+  with the name of the speaker).
   After `FLOOR_MAX_WAIT_SECONDS` (15 s by default), Aletheia speaks, and the lobe_frontal forgets
   the speakers that it held. This applies to every waiting message: voice, text and proactive.
   Nobody interrupts Aletheia while she speaks.
+
+#### `cortex.prompt.draft`
+
+A speculative inference order, for a voice turn that is possibly complete. The `io_oreilles` service
+publishes `io.user.speak.draft` during the pause that can end the turn. The cortex sends this topic
+to the lobe_frontal (subscriber: `lobe_frontal`). The lobe_frontal can start the inference early.
+
+- **Payload (JSON):** the same shape as `cortex.prompt`, with `channel: "voice"` and
+  `origin: "voice"`. It has no `images`, no `audio` and no `source`.
+  ```json
+  {
+    "prompt": "Milo: Hello Aletheia",
+    "correlation_id": "uuid-v4",
+    "channel": "voice",
+    "origin": "voice"
+  }
+  ```
+- The cortex formats `prompt` exactly as for `io.user.speak`. The lobe_frontal uses the result of a
+  draft only when the final `cortex.prompt` has the same `prompt`.
+- The draft has its own `correlation_id`. The final message has a different one.
+- The cortex also publishes `hippocampe.context.build` with the `correlation_id` of the draft.
+- A draft is not an interaction. The cortex publishes no `cortex.interaction.started` for it.
+- Best effort, fire-and-forget. No answer is due. A later draft replaces the former draft.
+- An empty text gives no message.
+- **The draft turn of the lobe_frontal.** The lobe_frontal starts a draft only if no turn is active,
+  no message waits, the inference slot is free and no other person holds the floor. A draft has no
+  side effect: no publication, no history, no tool. The turn of the final `cortex.prompt` takes the
+  result only with the same `prompt`, `channel` and `origin`, with no skipped message. Its
+  fragments carry the `correlation_id` of the final message. A draft with no final message dies
+  after 5 s. `LLM_DRAFT_TURNS=false` stops the draft turns.
 
 #### `hippocampe.context.build`
 
@@ -222,8 +275,12 @@ the Qdrant RAG search in parallel.
   ```
 - The RAG search runs only if `prompt` is not empty. Thus a voice message that carries audio only
   does not pay the cost of an embedding search.
-- The cortex publishes it for each message. The lobe_frontal publishes it again, with the same
-  `correlation_id`, for a message that waited in its queue.
+- The cortex publishes it for each message, and for each draft (see `cortex.prompt.draft`). The
+  lobe_frontal publishes it again, with the same `correlation_id`, for a message that waited in its
+  queue.
+- The lobe_frontal also publishes it between turns, with an empty `prompt` and a `correlation_id`
+  that starts with `warmup-`, to read the history of the next turn for its cache warm-up. No RAG
+  search runs.
 
 #### `hippocampe.context.ready`
 
@@ -489,8 +546,14 @@ The speaker starts to play a fragment. **The process that plays the sound publis
 when it plays on the local sound card, `io_discord` when it plays in the Discord voice channel. With
 `MUTE_LOCAL_PLAYBACK`, `io_voix` plays nothing and does not publish it. It contains no audio.
 
-If `io_discord` cannot play a fragment (no voice connection, or no audio), it publishes
-`io.voice.speak.start` and `io.voice.speak.end` at once. Thus the end of an answer is never lost.
+`io_voix` publishes it when the first chunk goes to the sound card. `io_discord` publishes it when
+the first audio of the fragment goes to the Discord player. There is one `.start` and one `.end` for
+each fragment that has audio.
+
+If `io_discord` cannot play a fragment (no voice connection, a playback error, or a disconnection),
+it publishes the missing `io.voice.speak.start` and `io.voice.speak.end` at once. Thus the end of an
+answer is never lost. The last fragment of an answer always gives the two events, also when it has
+no audio.
 
 - **Payload (JSON):**
   ```json
@@ -502,23 +565,51 @@ If `io_discord` cannot play a fragment (no voice connection, or no audio), it pu
   }
   ```
 
+#### `io.voice.speak.chunk`
+
+One chunk of the audio of one fragment. `io_voix` publishes it as soon as the chunk is synthesized,
+only with `MUTE_LOCAL_PLAYBACK`. The `voice` cog of `io_discord` subscribes to this topic, thus the
+playback starts at the first chunk and does not wait for the full fragment.
+
+The messages come in strict order: the chunks of a fragment, then the chunks of the next fragment.
+Each fragment ends with one closing message: `is_final` is true and `pcm` is empty. A synthesis that
+fails gives this closing message too. A last fragment with no text gives only the closing message,
+with `chunk: 0` and `is_last: true`. A fragment with no text that is not the last one gives no
+message.
+
+- **Payload (JSON):**
+  ```json
+  {
+    "sequence": 1,
+    "chunk": 0,
+    "pcm": "base64... (s16le, mono), or an empty string",
+    "sample_rate": 44100,
+    "is_final": false,
+    "is_last": false,
+    "text": "Hello ",
+    "correlation_id": "uuid-v4"
+  }
+  ```
+- `sequence`, `is_last`, `text` and `correlation_id` are those of the fragment. All the chunks of a
+  fragment have the same values.
+- `chunk`: the index of the chunk in the fragment. It starts at 0.
+- `sample_rate`: the rate of `pcm`. Consumers must not assume a rate.
+
 #### `io.voice.speak.audio`
 
 The synthesized audio of one fragment. `io_voix` publishes it between `io.voice.speak.start` and
 `io.voice.speak.end`. The local playback on the sound card continues in parallel, if
 `MUTE_LOCAL_PLAYBACK` is not set.
 
-`io_voix` synthesizes each fragment in chunks and plays them as they become available, but it
-publishes **one message for each fragment**, not one for each chunk. Thus this topic keeps its
-meaning. The audio is 44.1 kHz since the change to the Audio8 engine. Consumers read the rate in the
-WAV header. They must not assume a rate.
+`io_voix` synthesizes each fragment in chunks. This topic gives **one message for each fragment**,
+not one for each chunk. The chunks go on `io.voice.speak.chunk`. The audio is 44.1 kHz since the
+change to the Audio8 engine. Consumers read the rate in the WAV header. They must not assume a rate.
 
 A fragment with no text gives a message only if it is the last fragment (`is_last: true`). Then
 `audio` is an empty string. This message tells the player that the answer ended. A synthesis that
 fails on the last fragment gives the same empty message.
 
-The `voice` cog of `io_discord` subscribes to this topic. It plays each fragment in the voice channel
-that the bot joined, and it publishes `io.voice.speak.start` and `.end` around the playback.
+The consumer is `io_visage`. `io_discord` does not use this topic: it plays the chunks.
 
 - **Payload (JSON):**
   ```json
@@ -592,14 +683,14 @@ restart of the cortex clears them.
 
 | Service | Subscribes to | Publishes on |
 |---|---|---|
-| cortex | `io.user.msg.text`, `io.user.speak`, `io.user.speak.raw`, `limbic.proactive.trigger`, `lobe.fragment_stream` | `cortex.prompt`, `hippocampe.context.build`, `cortex.interaction.started` |
-| lobe_frontal | `cortex.prompt`, `hippocampe.context.ready`, `limbic.mood.update`, `io.vision.state`, `io.voice.speak.start`, `io.voice.speak.end`, `io.user.voice.activity`, `lobe.topic.generate` (reply) | `lobe.fragment_stream`, `hippocampe.history.add` (also request), `hippocampe.context.build` (a message that waited), `limbic.mood.set`, `hippocampe.rag.query` (request), `hippocampe.rag.add` (request) |
+| cortex | `io.user.msg.text`, `io.user.speak`, `io.user.speak.draft`, `io.user.speak.raw`, `limbic.proactive.trigger`, `lobe.fragment_stream` | `cortex.prompt`, `cortex.prompt.draft`, `hippocampe.context.build`, `cortex.interaction.started` |
+| lobe_frontal | `cortex.prompt`, `cortex.prompt.draft`, `hippocampe.context.ready`, `limbic.mood.update`, `io.vision.state`, `io.voice.speak.start`, `io.voice.speak.end`, `io.user.voice.activity`, `lobe.topic.generate` (reply) | `lobe.fragment_stream`, `hippocampe.history.add` (also request), `hippocampe.context.build` (a message that waited), `limbic.mood.set`, `hippocampe.rag.query` (request), `hippocampe.rag.add` (request) |
 | hippocampe | `hippocampe.context.build`, `hippocampe.history.add` (optional reply), `hippocampe.rag.query`, `hippocampe.rag.add` | `hippocampe.context.ready` |
 | limbic | `limbic.mood.set`, `cortex.interaction.started`, `io.presence.discord_voice` | `limbic.mood.update`, `limbic.proactive.trigger`, `lobe.topic.generate` (request) |
-| io_oreilles | `io.discord.voice.frame` (`--discord` only) | `io.user.speak`, `io.user.speak.raw`, `io.user.voice.activity` |
-| io_voix | `lobe.fragment_stream` | `io.voice.speak.audio`; `io.voice.speak.start`, `io.voice.speak.end` (local playback only) |
+| io_oreilles | `io.discord.voice.frame` (`--discord` only) | `io.user.speak`, `io.user.speak.draft`, `io.user.speak.raw`, `io.user.voice.activity` |
+| io_voix | `lobe.fragment_stream` | `io.voice.speak.audio`; `io.voice.speak.chunk` (`MUTE_LOCAL_PLAYBACK` only); `io.voice.speak.start`, `io.voice.speak.end` (local playback only) |
 | terminal | `lobe.fragment_stream` | `io.user.msg.text` |
-| io_discord | `lobe.fragment_stream`, `io.voice.speak.audio` | `io.user.msg.text`, `io.presence.discord_voice`, `io.discord.voice.frame`, `io.voice.speak.start`, `io.voice.speak.end` |
+| io_discord | `lobe.fragment_stream`, `io.voice.speak.chunk` | `io.user.msg.text`, `io.presence.discord_voice`, `io.discord.voice.frame`, `io.voice.speak.start`, `io.voice.speak.end` |
 | io_text | — | `io.user.msg.text` |
 | io_visage | `limbic.mood.update`, `io.voice.speak.start`, `io.voice.speak.audio`, `io.voice.speak.end`, `cortex.interaction.started`, `io.user.voice.activity` | — |
 | io_yeux | `cortex.interaction.started`, `io.voice.speak.start`, `io.voice.speak.end`, `lobe.fragment_stream` | `io.vision.state` |

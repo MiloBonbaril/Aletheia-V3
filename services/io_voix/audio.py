@@ -59,3 +59,24 @@ def encode_wav_b64(samples, sample_rate: int) -> str:
     buf = io.BytesIO()
     sf.write(buf, samples, sample_rate, format="WAV")
     return base64.b64encode(buf.getvalue()).decode()
+
+
+def chunk_messages(sample_rate: int, publish):
+    """Rend le `put` d'UN fragment qui traduit chaque `AudioChunk` en payload
+    `io.voice.speak.chunk`, numéroté depuis 0. `publish` doit garder l'ordre des appels.
+
+    Le marqueur de fin (`final`) porte un `pcm` vide.
+    """
+    index = 0
+
+    def put(item: AudioChunk) -> None:
+        nonlocal index
+        pcm = np.clip(item.samples * 32767.0, -32768, 32767).astype("<i2").tobytes()
+        publish({
+            "sequence": item.sequence, "chunk": index, "pcm": base64.b64encode(pcm).decode(),
+            "sample_rate": sample_rate, "is_final": item.final, "is_last": item.is_last,
+            "text": item.text, "correlation_id": item.correlation_id,
+        })
+        index += 1
+
+    return put

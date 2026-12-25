@@ -3,6 +3,12 @@
 
 const SPEECH_PROB_THRESHOLD: f32 = 0.5;
 pub const SILENCE_FRAMES_TO_END: u32 = 20; // ~600ms of 512-sample @16kHz frames
+/// Silent frames after which a pause gives a `SpeechPaused` copy of the turn so far, for a draft
+/// transcription. ~192 ms: longer than the gap inside a word, far before the end of the turn.
+/// `STT_DRAFT_SILENCE_MS` changes it, 0 disables it.
+pub const DEFAULT_DRAFT_SILENCE_FRAMES: u32 = 6;
+/// One VAD frame: 512 samples at 16 kHz.
+const FRAME_MS: u32 = 32;
 /// A segment carrying less speech than this never reaches Whisper. One frame above the
 /// threshold used to open a segment, and Whisper always returns *something*: a 160ms cough
 /// came back as "Merci d'avoir regardé cette vidéo !", a 224ms one as "Salut !". `main.rs`
@@ -37,6 +43,32 @@ const HARD_CUT_OVERLAP_SAMPLES: usize = 16_000 / 2; // 500 ms
 const PREROLL_FRAMES: usize = 7; // ~224 ms
 const PREROLL_SAMPLES: usize = PREROLL_FRAMES * 512;
 
+/// `STT_DRAFT_SILENCE_MS` as a number of silent frames, rounded up to a full frame. The result
+/// stays below `SILENCE_FRAMES_TO_END`: a draft at the end of the turn is useless. 0 disables.
+pub fn draft_silence_frames(env: Option<&str>) -> u32 {
+    let Some(value) = env.map(str::trim).filter(|v| !v.is_empty()) else {
+        return DEFAULT_DRAFT_SILENCE_FRAMES;
+    };
+    match value.parse::<u32>() {
+        Ok(ms) => ms.div_ceil(FRAME_MS).min(SILENCE_FRAMES_TO_END - 1),
+        Err(e) => {
+            tracing::warn!("STT_DRAFT_SILENCE_MS={value} is not a number of ms ({e}): default kept.");
+            DEFAULT_DRAFT_SILENCE_FRAMES
+        }
+    }
+}
+
+/// What a chunk of audio sent to the STT thread is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SegmentKind {
+    /// Copy of an open turn during a pause (`SpeechPaused`). Best effort: it can be dropped.
+    Draft,
+    /// Forced cut of a long turn (`SpeechContinues`): the speaker has not stopped.
+    Partial,
+    /// End of the turn (`SpeechEnded`).
+    Final,
+}
+
 /// What happened when a scored frame was pushed into the segmenter.
 pub enum FrameOutcome {
     Idle,
@@ -50,6 +82,10 @@ pub enum FrameOutcome {
     /// chunk now to hide its cost behind the ongoing speech, but hold the text: publishing it
     /// would make the entity answer half a sentence while the person is still talking.
     SpeechContinues(Vec<f32>),
+    /// A pause inside an open turn: a **copy** of the buffer, given once for each pause. The
+    /// copy is completed with digital silence to the length the final segment has if no speech
+    /// follows. The turn goes on, and the segmenter state does not change.
+    SpeechPaused(Vec<f32>),
     SpeechEnded(Vec<f32>),
     /// The segment ended, but it held too little speech to be worth transcribing.
     /// The frame count rides along so the logs can settle `MIN_SPEECH_FRAMES` on real audio.
@@ -72,6 +108,8 @@ pub struct VadSegmenter {
     /// ponytail: `Vec` avec `drain`, pas de `VecDeque`. 3584 échantillons déplacés toutes les
     /// 32 ms, c'est gratuit, et `append` vide le tampon dans le segment en une ligne.
     preroll: Vec<f32>,
+    /// Silent frames that give a `SpeechPaused`; 0 gives none.
+    draft_silence_frames: u32,
 }
 
 impl VadSegmenter {
@@ -84,7 +122,14 @@ impl VadSegmenter {
             last_pause_at: None,
             emitted_partial: false,
             preroll: Vec::with_capacity(PREROLL_SAMPLES + 512),
+            draft_silence_frames: DEFAULT_DRAFT_SILENCE_FRAMES,
         }
+    }
+
+    /// Change the pause length that gives a `SpeechPaused` (see `draft_silence_frames`).
+    pub fn draft_after(mut self, silence_frames: u32) -> Self {
+        self.draft_silence_frames = silence_frames;
+        self
     }
 
     /// Split the buffer at the ceiling and keep the remainder for the next chunk.
@@ -105,6 +150,19 @@ impl VadSegmenter {
         self.speech_frames = 0;
         self.emitted_partial = true;
         FrameOutcome::SpeechContinues(chunk)
+    }
+
+    /// The turn so far, with zeros added until its silence tail is as long as the one of a
+    /// final segment (`SILENCE_FRAMES_TO_END + 1` frames). With the short real tail only, the
+    /// draft text rarely equals the final text (README, "Draft transcription").
+    fn draft_copy(&self) -> Vec<f32> {
+        // `draft_after` accepts any value: a pause at or above the end never reaches here.
+        let missing = (SILENCE_FRAMES_TO_END + 1).saturating_sub(self.silence_frames) as usize;
+        let len = self.speech_buffer.len() + missing * 512;
+        let mut copy = Vec::with_capacity(len);
+        copy.extend_from_slice(&self.speech_buffer);
+        copy.resize(len, 0.0);
+        copy
     }
 
     /// Feed one VAD-scored frame (its probability of containing speech).
@@ -153,6 +211,11 @@ impl VadSegmenter {
                 } else {
                     FrameOutcome::SpeechEnded(segment)
                 }
+            } else if self.silence_frames == self.draft_silence_frames
+                && (self.speech_frames >= MIN_SPEECH_FRAMES || self.emitted_partial)
+            {
+                // `silence_frames` only grows during a pause, so `==` fires once per pause.
+                FrameOutcome::SpeechPaused(self.draft_copy())
             } else {
                 FrameOutcome::Speaking
             }
@@ -459,6 +522,121 @@ mod tests {
             }
             _ => panic!("expected SpeechEnded"),
         }
+    }
+
+    /// Pushes `n` silent frames and returns the drafts that came out.
+    fn drafts(seg: &mut VadSegmenter, n: u32) -> Vec<Vec<f32>> {
+        (0..n)
+            .filter_map(|_| match seg.push_frame(&frame(0.0), 0.1) {
+                FrameOutcome::SpeechPaused(audio) => Some(audio),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_pause_gives_one_draft_with_the_turn_so_far() {
+        let mut seg = VadSegmenter::new();
+        speak(&mut seg, MIN_SPEECH_FRAMES as usize);
+        assert!(drafts(&mut seg, DEFAULT_DRAFT_SILENCE_FRAMES - 1).is_empty());
+        let first = drafts(&mut seg, 1);
+        assert_eq!(first.len(), 1);
+        assert_eq!(
+            first[0].len(),
+            512 * (MIN_SPEECH_FRAMES + SILENCE_FRAMES_TO_END + 1) as usize
+        );
+        let rest = SILENCE_FRAMES_TO_END - DEFAULT_DRAFT_SILENCE_FRAMES;
+        assert!(drafts(&mut seg, rest).is_empty(), "one draft for each pause");
+    }
+
+    #[test]
+    fn a_cough_gives_no_draft() {
+        let mut seg = VadSegmenter::new();
+        speak(&mut seg, MIN_SPEECH_FRAMES as usize - 1);
+        assert!(drafts(&mut seg, SILENCE_FRAMES_TO_END).is_empty());
+    }
+
+    #[test]
+    fn speech_after_a_pause_gives_a_second_draft() {
+        let mut seg = VadSegmenter::new();
+        speak(&mut seg, MIN_SPEECH_FRAMES as usize);
+        let first = drafts(&mut seg, DEFAULT_DRAFT_SILENCE_FRAMES);
+        speak(&mut seg, 3);
+        let second = drafts(&mut seg, DEFAULT_DRAFT_SILENCE_FRAMES);
+        assert_eq!((first.len(), second.len()), (1, 1));
+        assert!(second[0].len() > first[0].len());
+        // The real audio of the first draft, without its added zeros.
+        let real = 512 * (MIN_SPEECH_FRAMES + DEFAULT_DRAFT_SILENCE_FRAMES) as usize;
+        assert_eq!(second[0][..real], first[0][..real]);
+    }
+
+    #[test]
+    fn a_draft_is_as_long_as_the_final_segment_when_no_speech_follows() {
+        let mut seg = VadSegmenter::new();
+        speak(&mut seg, MIN_SPEECH_FRAMES as usize);
+        // Room tone, not zeros: it tells the real tail from the added silence.
+        let mut draft = None;
+        let mut last = None;
+        for _ in 0..=SILENCE_FRAMES_TO_END {
+            match seg.push_frame(&frame(0.25), 0.1) {
+                FrameOutcome::SpeechPaused(audio) => draft = Some(audio),
+                FrameOutcome::SpeechEnded(segment) => last = Some(segment),
+                _ => {}
+            }
+        }
+        let (draft, last) = (draft.expect("a draft"), last.expect("a final segment"));
+        assert_eq!(draft.len(), last.len());
+        let real = 512 * (MIN_SPEECH_FRAMES + DEFAULT_DRAFT_SILENCE_FRAMES) as usize;
+        assert_eq!(draft[..real], last[..real]);
+        assert!(draft[real..].iter().all(|&s| s == 0.0), "added tail: digital silence");
+        assert!(last[real..].iter().all(|&s| s == 0.25), "final segment: real audio only");
+    }
+
+    #[test]
+    fn drafts_do_not_change_the_final_segment() {
+        let run = |mut seg: VadSegmenter| {
+            speak(&mut seg, MIN_SPEECH_FRAMES as usize);
+            pause(&mut seg, DEFAULT_DRAFT_SILENCE_FRAMES as usize + 2);
+            match utterance(&mut seg, MIN_SPEECH_FRAMES) {
+                FrameOutcome::SpeechEnded(segment) => segment,
+                _ => panic!("expected SpeechEnded"),
+            }
+        };
+        let with = run(VadSegmenter::new());
+        let without = run(VadSegmenter::new().draft_after(0));
+        let bits = |v: &[f32]| v.iter().map(|s| s.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&with), bits(&without));
+    }
+
+    #[test]
+    fn zero_disables_the_drafts() {
+        let mut seg = VadSegmenter::new().draft_after(0);
+        speak(&mut seg, MIN_SPEECH_FRAMES as usize);
+        assert!(drafts(&mut seg, SILENCE_FRAMES_TO_END).is_empty());
+    }
+
+    #[test]
+    fn a_short_tail_after_a_forced_cut_still_gives_a_draft() {
+        let mut seg = VadSegmenter::new();
+        speak(&mut seg, FRAMES_TO_CEILING);
+        speak(&mut seg, 1);
+        let out = drafts(&mut seg, DEFAULT_DRAFT_SILENCE_FRAMES);
+        assert_eq!(out.len(), 1);
+        // Only the audio after the cut: the text of the first chunk is already held.
+        assert_eq!(
+            out[0].len(),
+            HARD_CUT_OVERLAP_SAMPLES + 512 * (1 + SILENCE_FRAMES_TO_END as usize + 1)
+        );
+    }
+
+    #[test]
+    fn the_draft_delay_stays_below_the_end_of_the_turn() {
+        assert_eq!(draft_silence_frames(None), DEFAULT_DRAFT_SILENCE_FRAMES);
+        assert_eq!(draft_silence_frames(Some("192")), 6);
+        assert_eq!(draft_silence_frames(Some("1")), 1);
+        assert_eq!(draft_silence_frames(Some("0")), 0);
+        assert_eq!(draft_silence_frames(Some("5000")), SILENCE_FRAMES_TO_END - 1);
+        assert_eq!(draft_silence_frames(Some("abc")), DEFAULT_DRAFT_SILENCE_FRAMES);
     }
 
     #[test]
