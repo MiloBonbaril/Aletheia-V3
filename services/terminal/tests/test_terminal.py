@@ -63,12 +63,52 @@ def test_no_profile_starts_two_services_that_share_a_device():
     """io_voix and io_voix_muet share the speaker; the io_oreilles pair shares the audio input;
     the llama-server entries share port 8080 (llama-server-lfm3-vl is on 8081)."""
     manifest = Manifest.load(HERE.parent / "services.toml", ROOT)
+    takes = {e.name: e.takes for e in manifest.entries}
+    for group in ({"io_voix", "io_voix_muet"}, {"io_oreilles", "io_oreilles_discord"}, {"io_yeux", "io_yeux_lfm"}):
+        assert len({takes[n] for n in group}) == 1 and None not in {takes[n] for n in group}
+    on_8080 = {e.name for e in manifest.entries if "8080" in e.cmd}
+    assert on_8080 and on_8080 == {n for n, device in takes.items() if device == "port-8080"}
     for name, members in manifest.profiles.items():
         for group in ({"io_voix", "io_voix_muet"}, {"io_oreilles", "io_oreilles_discord"},
                       {"llama-server", "llama-server-qwen", "llama-server-bonsai", "llama-server-luth",
                        "llama-server-aletheia", "llama-server-aletheia-qwen",
                        "llama-server-aletheia-qwen-dpo"}):
             assert len(group & set(members)) <= 1, f"le profil {name} lance {group} ensemble"
+
+
+def test_a_service_does_not_start_when_its_device_is_held(tmp_path):
+    from supervisor import Supervisor
+
+    path = tmp_path / "pair.toml"
+    path.write_text("".join(
+        f'[[service]]\nname = "{n}"\ncwd = "."\ncmd = ["sleep", "30"]\ntakes = "speaker"\n' for n in ("loud", "muted")
+    ) + '[[service]]\nname = "free"\ncwd = "."\ncmd = ["sleep", "30"]\n')
+
+    async def run():
+        sup = Supervisor(Manifest.load(path, tmp_path), lambda *_: None)
+        state = lambda: {n: s.alive for n, s in sup.services.items()}  # noqa: E731
+        try:
+            await sup.start_sequence(["loud"])
+            await sup.start_sequence(["muted", "free"])
+            assert sup.holders("muted") == ["loud"]
+            assert state() == {"loud": True, "muted": False, "free": True}
+            # The reader accepted to stop `loud`, and only that one.
+            await sup.start_sequence(["muted"], frozenset({"loud", "free"}))
+            assert state() == {"loud": False, "muted": True, "free": True}
+        finally:
+            await sup.stop_sequence(sup.order)
+
+    asyncio.run(run())
+
+
+def test_manifest_rejects_a_profile_that_takes_a_device_two_times(tmp_path):
+    bad = tmp_path / "pair.toml"
+    bad.write_text(
+        '[[service]]\nname = "a"\ncwd = "."\ntakes = "p"\n[[service]]\nname = "b"\ncwd = "."\ntakes = "p"\n'
+        '[profile.p]\nservices = ["a", "b"]\n'
+    )
+    with pytest.raises(ValueError, match="same device"):
+        Manifest.load(bad, ROOT)
 
 
 def test_every_profile_names_known_services():

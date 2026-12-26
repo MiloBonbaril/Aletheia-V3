@@ -85,6 +85,9 @@ class Entry:
     ready_tcp: str | None = None
     env: dict[str, str] = field(default_factory=dict)
     depends_on: list[str] = field(default_factory=list)
+    # The device that the service takes for itself. Two services that take the
+    # same one never run together.
+    takes: str | None = None
     note: str | None = None
     # The URL of the web page of the service, on the loopback interface. The
     # console puts it in a frame: the Avatar tab shows the page of io_visage.
@@ -138,6 +141,7 @@ class Manifest:
                 ready_tcp=s.get("ready_tcp"),
                 env={k: str(v) for k, v in s.get("env", {}).items()},
                 depends_on=s.get("depends_on", []),
+                takes=s.get("takes"),
                 note=s.get("note"),
                 ui=s.get("ui"),
             )
@@ -156,6 +160,9 @@ class Manifest:
             unknown = set(members) - set(names)
             if unknown:
                 raise ValueError(f"profile {pname} names unknown services: {sorted(unknown)}")
+            taken = [e.takes for e in entries if e.takes and e.name in members]
+            if len(taken) != len(set(taken)):
+                raise ValueError(f"profile {pname} starts two services that take the same device")
 
         inside = root.resolve()
         config_files = []
@@ -222,6 +229,15 @@ class Service:
     @property
     def uptime(self) -> float | None:
         return None if self.started_at is None else time.monotonic() - self.started_at
+
+    @property
+    def alive(self) -> bool:
+        """True while the service can hold its device, thus also during its stop."""
+        if self.status == "starting":
+            return True
+        if self.entry.kind == "docker":
+            return self.status in ("running", "stopping")
+        return self.proc is not None and self.proc.returncode is None
 
     def _track(self, coro) -> None:
         task = asyncio.create_task(coro)
@@ -487,11 +503,27 @@ class Supervisor:
             raise KeyError(name)
         return self.services[name]
 
-    async def start_sequence(self, names: list[str]) -> None:
-        """Start services in manifest order, waiting for the ones that declare it."""
+    def holders(self, name: str) -> list[str]:
+        """The other services that are alive and that hold the device of this one."""
+        takes = self.services[name].entry.takes
+        return [
+            n for n in self.order
+            if takes and n != name and self.services[n].entry.takes == takes and self.services[n].alive
+        ]
+
+    async def start_sequence(self, names: list[str], replace: frozenset[str] = frozenset()) -> None:
+        """Start services in manifest order, waiting for the ones that declare it.
+
+        A service whose device is held does not start. `replace` names the
+        holders that the reader accepted to stop: the daemon stops no other one.
+        """
+        await self.stop_sequence([h for n in names for h in self.holders(n) if h in replace])
         for name in [n for n in self.order if n in set(names)]:
             service = self.services[name]
             if service.status == "running":
+                continue
+            if held := self.holders(name):
+                service.push(f"pas démarré : {held[0]} tourne et prend la même ressource", "warn")
                 continue
             await service.start()
             if service.entry.ready_tcp and service.status == "running":

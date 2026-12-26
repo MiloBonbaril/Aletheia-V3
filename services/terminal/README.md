@@ -17,7 +17,8 @@ The service has two parts:
 
 Read `docs/adr/0003-terminal-superviseur-de-processus-local.md` for the reasons of the design,
 `docs/adr/0004-le-terminal-publie-et-ecoute-un-seul-sujet.md` for the bus access of the chat tab, and
-`docs/adr/0009-le-terminal-montre-l-avatar-dans-un-cadre.md` for the avatar tab.
+`docs/adr/0009-le-terminal-montre-l-avatar-dans-un-cadre.md` for the avatar tab, and
+`docs/adr/0011-la-console-dessine-aletheia-elle-meme.md` for the portrait of Aletheia.
 
 ## 🚀 Start
 
@@ -109,9 +110,22 @@ no network access.
 
 - **Themes**: light, dark, or the theme of the system, which is the default. `style.css` gives the
   colors in two blocks of roles, one for each theme. Add a color there, never in a rule.
-- **The band at the top of `Services`** says the state of Aletheia in one sentence. It shows the
-  services of the selected profile in the start order, one cell for each service. A click on a
-  cell opens the logs.
+- **The scene at the top of `Services`** shows Aletheia and the state of the system in two words:
+  `dort`, `s'éveille`, `veille`, `écoute`, `réfléchit`, `parle`, `somnole`, `s'endort` or
+  `vacille`. The services of the selected profile are around her, clockwise in the start order. A
+  service that is not in the profile appears too when it runs or when it is in error. Each one has
+  a nerve that goes to its organ. A light on a nerve is a real log line of the service. The nerve of
+  `nats` beats at the message rate of the bus. A click on a service opens its logs.
+- **One action** is under her, and it changes with the state: wake her up, follow the start, write to
+  her, or start again the service that crashed. Her answer appears as a subtitle.
+- **The silks**: each service wears a pattern and two colors, as a jockey does. The rim gives the
+  state. The same silk identifies the service in the list, the logs, the VRAM bar and the tickets.
+  `organs.js` holds the silk, the role and the organ of each service. A new service gets a silk from
+  its name.
+- **The portrait**: `portrait.py` builds `web/aletheia/` from `../2D_Aletheia` at the start of the
+  daemon. There is one canvas only: it goes from the scene to the header, to `Chat` and to `Avatar`.
+  It draws 24 to 60 images each second, and none when the page is hidden. With "reduce motion", she
+  takes her pose and stays still.
 - **Keyboard**: `Ctrl+K` opens the command palette (tabs, services, profiles, themes), `/` goes to
   the filter, and `Esc` closes the panel. The tab is in the address, thus a reload stays on it.
 - **Confirmation**: a command that stops many services, or that deletes a ticket, needs a second
@@ -119,8 +133,9 @@ no network access.
 - **Drafts**: a change of tab or of file keeps a text that you did not save. The browser asks
   before it closes the page. A reload loses the draft.
 
-There is no build step. `app.js` holds the stream and the top bar, each tab has its own module, and
-`ui.js` holds the shared parts.
+There is no build step. `app.js` holds the stream and the top bar, and each tab has its own module.
+`scene.js` holds the scene and the state of Aletheia, `her.js` the portrait, and `ui.js` the shared
+parts.
 
 ## 💬 The Chat tab
 
@@ -129,7 +144,9 @@ shows the answer. `Enter` sends. `Shift+Enter` gives a new line.
 
 The answer appears word by word: the daemon rebuilds it from `lobe.fragment_stream`, and it sends
 the message again at each fragment. A cursor shows that the last fragment is not there yet. A turn
-with no text is a `stay_silent` call, and the tab writes "silence".
+with no text is a `stay_silent` call, and the tab writes "Elle a choisi de se taire". The lips of the
+portrait follow the text. The sound stays the work of `io_voix`. The field under Aletheia in the
+`Services` tab sends the same message, and the two fields share one draft.
 
 **This is the only place where the daemon touches the bus.** It publishes one topic, it subscribes
 to one topic, and `/connz` shows the daemon under the name `terminal` with one subscription. That
@@ -142,19 +159,21 @@ log buffers, and nothing goes to the disk.
 
 ## 👤 The Avatar tab
 
-The tab shows the animation engine of Aletheia: the page of `io_visage`, served by the avatar
-server of the sibling repository `../2D_Aletheia`, in a frame. The page has its own control panel:
-moods, gestures, lip sync, parameters and framing. The console adds the controls of the supervisor
-around it.
+The tab is her dressing room. The emotions, the gestures, the framing and the text to articulate act
+on the portrait of the console, with no service. Nothing of it goes to the stream.
+
+The `À l'antenne` block is about the real renderer: the page of `io_visage`, served by the avatar
+server of the sibling repository `../2D_Aletheia`.
 
 - `Démarrer`, `Arrêter` and `Redémarrer` act on the service `io_visage`.
-- A badge shows the state of the NATS bridge of the avatar server, and one badge shows the number
-  of renderers. The frame is a renderer, as the OBS browser source is. With the tab open and OBS
-  connected, the count is 2.
-- `Ouvrir à part` opens the page in a new browser tab. `URL OBS` copies the URL of the browser
-  source.
+- The text gives the state of the NATS bridge of the avatar server and the number of renderers.
+- `Voir la page du stream` shows the page of `io_visage` in a frame, with its own control panel. The
+  frame is a renderer, as the OBS browser source is. With the frame open and OBS connected, the
+  count is 2.
+- `Ouvrir à part` opens the page in a new browser tab. `Copier l'URL OBS` copies the URL of the
+  browser source.
 
-The console mounts the frame only while the tab is open. The daemon reads `/api/health` of the
+The console mounts the frame only while you look at it. The daemon reads `/api/health` of the
 avatar server at each sample, because the browser cannot read it from another origin. The `ui`
 field of `io_visage` in `services.toml` gives the URL.
 
@@ -223,8 +242,19 @@ The daemon gives a pseudo-terminal to each child, because two services need one:
 
 ## 🔀 The pairs that share a device
 
-Some entries come in groups. Two members of a group must never run together. A test holds
-that rule for every profile.
+Some entries come in groups. Two members of a group must never run together. The key `takes` of
+`services.toml` gives the device that an entry takes for itself, and the daemon applies the rule:
+
+- It refuses to start a service while another one holds its device.
+- It refuses a manifest where a profile starts two services that take the same device.
+- It stops a holder only when the request names it: `POST /api/services/io_voix_muet/start?replace=io_voix`.
+
+The console shows the exchange before it does it. The button of the second service is `Échanger`,
+and the button of a profile is `Passer à discord`. The first click names the services that stop. The
+second click does the exchange. A service with the same role in `web/organs.js`, for example another
+model on port 8080, is a stand-in: it takes the place in the profile, and nothing stops it.
+
+The groups are:
 
 - `io_oreilles` / `io_oreilles_discord`: the local microphone, or the per-speaker audio of a
   Discord voice channel (`--discord`).

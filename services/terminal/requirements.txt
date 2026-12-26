@@ -1,3 +1,5 @@
 aiohttp
 psutil
 nats-py
+# The living portrait of the console (portrait.py). Optional.
+pillow

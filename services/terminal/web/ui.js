@@ -100,8 +100,19 @@ export async function post(path) {
   }
   return false;
 }
-export const act = (name, action) => post(`/api/services/${encodeURIComponent(name)}/${action}`);
-export const actProfile = (name, action) => post(`/api/profiles/${encodeURIComponent(name)}/${action}`);
+// `replace` names the services that the reader accepted to stop: they hold a
+// device that the new one takes. The daemon stops no other one.
+const path = (kind, name, action, replace = []) => (
+  `/api/${kind}/${encodeURIComponent(name)}/${action}${replace.length ? `?replace=${replace.map(encodeURIComponent).join(",")}` : ""}`);
+export const act = (name, action, replace) => post(path("services", name, action, replace));
+export const actProfile = (name, action, replace) => post(path("profiles", name, action, replace));
+
+const ALIVE = ["starting", "running", "stopping"];
+/** The names of the services that hold the device of `s`: they cannot run with it. */
+export const holders = (services, s) => (s.takes
+  ? services.filter((o) => o.name !== s.name && o.takes === s.takes && ALIVE.includes(o.status)).map((o) => o.name)
+  : []);
+export const list = (names) => (names.length < 2 ? names.join("") : `${names.slice(0, -1).join(", ")} et ${names.at(-1)}`);
 
 export async function copyText(text, what) {
   try {
@@ -117,6 +128,7 @@ export async function copyText(text, what) {
 // Geometry in the style of Lucide (ISC license): 24 px box, 2 px round strokes.
 const ICONS = {
   play: html`<path d="M7 4.5v15l12-7.5z" fill="currentColor" />`,
+  swap: html`<path d="M4 8h15M15 4l4 4-4 4M20 16H5M9 12l-4 4 4 4" />`,
   stop: html`<rect x="6" y="6" width="12" height="12" rx="1.5" fill="currentColor" />`,
   restart: html`<path d="M21 12a9 9 0 1 1-2.64-6.36L21 8" /><path d="M21 3v5h-5" />`,
   build: html`<path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94z" />`,
@@ -157,7 +169,7 @@ export function Segmented({ label, options, value, onChange, iconOnly }) {
       ${options.map(([key, name, icon]) => html`
         <button key=${key} type="button" aria-pressed=${value === key ? "true" : "false"}
                 aria-label=${iconOnly ? name : undefined} title=${iconOnly ? name : undefined}
-                onClick=${() => onChange(key)}>
+                onClick=${(e) => onChange(key, e.currentTarget)}>
           ${icon && html`<${Icon} name=${icon} />`}${!iconOnly && name}
         </button>`)}
     </div>`;
@@ -168,7 +180,7 @@ export function Segmented({ label, options, value, onChange, iconOnly }) {
  * An embedded browser can refuse `confirm`, and the button would do nothing. It
  * disarms after 4 s, thus a forgotten armed button is not a trap.
  */
-export function ConfirmButton({ children, confirm, onConfirm, disabled, class: cls = "" }) {
+export function ConfirmButton({ children, confirm, onConfirm, disabled, class: cls = "", base = "btn" }) {
   const [armed, setArmed] = useState(false);
   const timer = useRef(null);
   useEffect(() => () => clearTimeout(timer.current), []);
@@ -180,7 +192,7 @@ export function ConfirmButton({ children, confirm, onConfirm, disabled, class: c
     timer.current = setTimeout(() => setArmed(false), 4000);
   };
   return html`
-    <button type="button" class=${`btn ${cls} ${armed ? "armed" : ""}`} disabled=${disabled} onClick=${click}>
+    <button type="button" class=${`${base} ${cls} ${armed ? "armed" : ""}`} disabled=${disabled} onClick=${click}>
       ${armed ? confirm : children}
     </button>`;
 }

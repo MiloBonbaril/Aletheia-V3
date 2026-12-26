@@ -1,5 +1,6 @@
 // The log panel of one service.
 import { html, useState, useEffect, useRef, useMemo } from "/web/vendor/htm-preact.module.js";
+import { Silk, organ } from "/web/organs.js";
 import {
   Icon, Status, Segmented, useStored, act, copyText, clock, duration, plural, fold,
 } from "/web/ui.js";
@@ -43,7 +44,7 @@ function Grip({ width, onWidth }) {
          }}></div>`;
 }
 
-export function LogPanel({ s, lines, onClear, onClose }) {
+export function LogPanel({ s, lines, actions, onClear, onClose }) {
   const [follow, setFollow] = useState(true);
   const [wrap, setWrap] = useStored("terminal.logWrap", true);
   const [level, setLevel] = useState("all");
@@ -79,9 +80,11 @@ export function LogPanel({ s, lines, onClear, onClose }) {
       <${Grip} width=${width} onWidth=${setWidth} />
       <header class="panel-head">
         <div class="panel-title">
-          <h2>${s.name}</h2><${Status} status=${s.status} />
+          <${Silk} name=${s.name} status=${s.status} />
+          <div><h2>${s.name}</h2><p>${organ(s.name).role}</p></div>
           <button type="button" class="icon-btn" onClick=${onClose} title="Fermer (Échap)" aria-label="Fermer les logs"><${Icon} name="x" /></button>
         </div>
+        <div class="panel-state"><${Status} status=${s.status} />${actions}</div>
         ${facts && html`<p class="facts">${facts}</p>`}
       </header>
       <div class="panel-tools">

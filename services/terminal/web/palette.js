@@ -1,12 +1,16 @@
 // The command palette (Ctrl+K): every command of the console, from the keyboard.
 import { html, useState, useEffect, useLayoutEffect, useRef, useMemo } from "/web/vendor/htm-preact.module.js";
-import { Icon, act, actProfile, fold, isBusy, STATE_FR } from "/web/ui.js";
+import { Icon, act, actProfile, fold, holders, isBusy, list as names, STATE_FR } from "/web/ui.js";
+import { cast } from "/web/organs.js";
 import { setTheme } from "/web/theme.js";
 
 function commands(snap, tabs, go, openLogs) {
   const list = tabs.map(([key, label, icon]) => ({ icon, label, hint: "Onglet", run: () => go(key) }));
   for (const [name, members] of Object.entries(snap.profiles)) {
-    list.push({ icon: "play", label: `Démarrer le profil ${name}`, hint: `${members.length} services`, run: () => actProfile(name, "start") });
+    const { rivals } = cast(snap, name);
+    list.push(rivals.length
+      ? { icon: "swap", label: `Passer au profil ${name}`, hint: `arrête ${names(rivals)}`, run: () => actProfile(name, "start", rivals) }
+      : { icon: "play", label: `Démarrer le profil ${name}`, hint: `${members.length} services`, run: () => actProfile(name, "start") });
   }
   for (const s of snap.services) {
     list.push({ icon: "services", label: `Logs de ${s.name}`, hint: STATE_FR[s.status], run: () => openLogs(s.name) });
@@ -15,7 +19,10 @@ function commands(snap, tabs, go, openLogs) {
       list.push({ icon: "restart", label: `Redémarrer ${s.name}`, run: () => act(s.name, "restart") });
       list.push({ icon: "stop", label: `Arrêter ${s.name}`, run: () => act(s.name, "stop") });
     } else {
-      list.push({ icon: "play", label: `Démarrer ${s.name}`, run: () => act(s.name, "start") });
+      const held = holders(snap.services, s);
+      list.push(held.length
+        ? { icon: "swap", label: `Démarrer ${s.name}`, hint: `arrête ${names(held)}`, run: () => act(s.name, "start", held) }
+        : { icon: "play", label: `Démarrer ${s.name}`, run: () => act(s.name, "start") });
     }
   }
   list.push(

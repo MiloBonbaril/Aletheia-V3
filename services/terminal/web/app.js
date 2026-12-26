@@ -1,7 +1,7 @@
 // The console: the stream of the daemon, the top bar and the five tabs. There
 // is no build step: the browser loads these modules as they are.
 import {
-  html, render, useState, useEffect, useRef, useCallback,
+  html, render, useState, useEffect, useLayoutEffect, useRef, useCallback,
 } from "/web/vendor/htm-preact.module.js";
 import { Icon, Segmented, Toasts, Empty } from "/web/ui.js";
 import { useTheme, setTheme } from "/web/theme.js";
@@ -11,7 +11,11 @@ import { AvatarTab } from "/web/avatar.js";
 import { KanbanTab } from "/web/kanban.js";
 import { ConfigTab } from "/web/config.js";
 import { Palette } from "/web/palette.js";
+import { Portrait, feel } from "/web/her.js";
+import { stateOf, useConversation, pulse } from "/web/scene.js";
 
+const calm = window.matchMedia("(prefers-reduced-motion: reduce)");
+const FACE = { x: 856, y: 262, h: 470 };
 const LOG_CAP = 2000;
 const LOG_FLUSH_MS = 80;
 const TABS = [
@@ -93,6 +97,7 @@ function useDaemon() {
         // Le daemon n'émet cet événement que lorsque le dossier a bougé.
         setTickets(payload.tickets);
       } else if (payload.type === "log") {
+        pulse(payload.service);
         (waiting[payload.service] = waiting[payload.service] || []).push(payload.line);
         if (!timer) timer = setTimeout(flush, LOG_FLUSH_MS);
       }
@@ -109,11 +114,24 @@ function App() {
   const [selected, setSelected] = useState(null);
   const [palette, setPalette] = useState(false);
   const [seen, setSeen] = useState(0);
+  const [typing, setTyping] = useState(false);
+  const [scene, setScene] = useState(null);
+  const [sceneVisible, setSceneVisible] = useState(true);
+  const [atTop, setAtTop] = useState(true);
   const filterRef = useRef(null);
   const theme = useTheme();
 
   useEffect(() => {
-    const follow = () => setTab(tabOfHash());
+    // The disc and Aletheia go from one tab to the other: the browser draws the
+    // way between the two pages. A click during a transition skips it.
+    const follow = () => {
+      const next = tabOfHash();
+      if (!document.startViewTransition || calm.matches) { setTab(next); return; }
+      document.startViewTransition(async () => {
+        setTab(next);
+        await new Promise((done) => { setTimeout(done, 30); });
+      }).ready.catch(() => {});
+    };
     window.addEventListener("hashchange", follow);
     return () => window.removeEventListener("hashchange", follow);
   }, []);
@@ -140,14 +158,35 @@ function App() {
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
+  // She leaves the scene for the header when the reader scrolls down to the list.
+  useLayoutEffect(() => {
+    if (!scene) { setSceneVisible(true); setAtTop(true); return undefined; }
+    const page = scene.parentNode;
+    const read = () => {
+      setSceneVisible(page.scrollTop < scene.offsetHeight * 0.8);
+      setAtTop(page.scrollTop < 24);
+    };
+    read();
+    page.addEventListener("scroll", read, { passive: true });
+    return () => page.removeEventListener("scroll", read);
+  }, [scene]);
+
+  const talk = useConversation(chat, heard);
+  talk.fresh = Boolean(talk.last) && heard != null && talk.last.id > heard;
+  const state = snap && stateOf(snap, { typing, thinking: talk.thinking, speaking: talk.speaking });
+  useEffect(() => { if (state) feel(state.key); }, [state && state.key]);
+  const away = tab === "kanban" || tab === "config" || (tab === "services" && !sceneVisible);
+
   const crashed = snap ? snap.services.filter((s) => s.status === "crashed").length : 0;
   useEffect(() => {
     document.title = `${crashed ? `(${crashed} en erreur) ` : ""}Aletheia, terminal`;
   }, [crashed]);
 
-  // A dot on the Chat tab when Aletheia spoke while another tab was open.
+  // A dot on the Chat tab when Aletheia spoke and nobody read it. The scene shows
+  // her words as a subtitle, thus it counts as a reading.
   const lastWord = lastAnswer(chat);
-  useEffect(() => { if (tab === "chat") setSeen(lastWord); }, [tab, lastWord]);
+  const reading = tab === "chat" || (tab === "services" && sceneVisible);
+  useEffect(() => { if (reading && !document.hidden) setSeen(lastWord); }, [reading, lastWord]);
 
   const openLogs = useCallback((name) => { go("services"); setSelected(name); }, []);
   const clearLogs = useCallback((name) => setLogs((prev) => ({ ...prev, [name]: [] })), []);
@@ -159,7 +198,7 @@ function App() {
 
   return html`
     <div class="shell">
-      <header class="topbar">
+      <header class=${`topbar ${tab !== "services" ? "" : atTop ? "over clear" : "over"}`}>
         <a class="brand" href="#services" aria-label="Aletheia, accueil du terminal"></a>
         <nav class="tabs" aria-label="Onglets">
           ${TABS.map(([key, label, icon]) => html`
@@ -167,6 +206,10 @@ function App() {
               <${Icon} name=${icon} /><span>${label}</span>${signal[key]}</a>`)}
         </nav>
         <div class="topbar-end">
+          ${state && away && html`
+            <a class=${`presence ${state.key}`} href="#services" title=${state.text}
+               onClick=${() => { if (scene) scene.scrollIntoView({ behavior: calm.matches ? "auto" : "smooth" }); }}>
+              <span class="lens"><${Portrait} camera=${FACE} rank=${1} fps=${20} /></span>${state.verb}</a>`}
           <button type="button" class="command" onClick=${() => setPalette(true)} disabled=${!snap} aria-label="Ouvrir la palette de commandes">
             <${Icon} name="search" /><span>Commandes</span><kbd>Ctrl K</kbd></button>
           <${Segmented} label="Thème" iconOnly options=${THEMES} value=${theme} onChange=${setTheme} />
@@ -175,13 +218,14 @@ function App() {
       ${snap && !online && html`
         <p class="offline" role="alert">Connexion au daemon perdue. L'état affiché date de la coupure, la console se reconnecte toute seule.</p>`}
       ${!snap
-        ? html`<div class="body"><main class="main"><${Empty} title="Connexion au daemon">
+        ? html`<div class="body"><main class="main plain"><${Empty} title="Connexion au daemon">
             <p>Si rien ne vient, lance <code>main.py</code> dans services/terminal.</p><//></main></div>`
         : tab === "config" ? html`<${ConfigTab} />`
         : tab === "kanban" ? html`<${KanbanTab} tickets=${tickets} setTickets=${setTickets} />`
-        : tab === "chat" ? html`<${ChatTab} messages=${chat} connected=${(snap.chat || {}).connected} />`
+        : tab === "chat" ? html`<${ChatTab} messages=${chat} connected=${(snap.chat || {}).connected} state=${state} onTyping=${setTyping} />`
         : tab === "avatar" ? html`<${AvatarTab} avatar=${snap.avatar} s=${snap.services.find((x) => x.name === snap.avatar.service)} />`
-        : html`<${ServicesTab} snap=${snap} logs=${logs} clearLogs=${clearLogs} selected=${selected} select=${setSelected} filterRef=${filterRef} />`}
+        : html`<${ServicesTab} snap=${snap} state=${state} talk=${talk} connected=${(snap.chat || {}).connected} onTyping=${setTyping}
+                                sceneRef=${setScene} sceneVisible=${sceneVisible} logs=${logs} clearLogs=${clearLogs} selected=${selected} select=${setSelected} filterRef=${filterRef} />`}
       ${palette && snap && html`<${Palette} snap=${snap} tabs=${TABS} go=${go} openLogs=${openLogs} onClose=${() => setPalette(false)} />`}
       <${Toasts} />
     </div>`;

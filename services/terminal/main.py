@@ -24,6 +24,7 @@ import aiohttp
 from aiohttp import web
 from aiohttp.web_runner import GracefulExit
 
+import portrait
 from chat import Chat
 from issues import Issues
 from metrics import BusMonitor, Sampler
@@ -97,6 +98,7 @@ class Daemon:
                     "restarts": service.restarts,
                     "exit_code": service.exit_code,
                     "depends_on": entry.depends_on,
+                    "takes": entry.takes,
                     "note": entry.note,
                     "ui": entry.ui,
                     "can_rebuild": bool(entry.rebuild),
@@ -216,6 +218,11 @@ async def api_stream(request: web.Request) -> web.StreamResponse:
     return response
 
 
+def to_replace(request: web.Request) -> frozenset[str]:
+    """The services that the reader accepted to stop: `?replace=io_voix,io_oreilles`."""
+    return frozenset(filter(None, request.query.get("replace", "").split(",")))
+
+
 @routes.post("/api/services/{name}/{action}")
 async def api_service_action(request: web.Request) -> web.Response:
     name = request.match_info["name"]
@@ -226,8 +233,14 @@ async def api_service_action(request: web.Request) -> web.Response:
     except KeyError:
         raise web.HTTPNotFound(text=f"service inconnu : {name}")
 
+    replace = to_replace(request)
+    if action in ("start", "restart"):
+        held = [n for n in app_daemon.supervisor.holders(name) if n not in replace]
+        if held:
+            raise web.HTTPConflict(text=f"{held[0]} tourne et prend la même ressource que {name}")
+
     if action == "start":
-        asyncio.create_task(app_daemon.supervisor.start_sequence([name]))
+        asyncio.create_task(app_daemon.supervisor.start_sequence([name], replace))
     elif action == "stop":
         asyncio.create_task(service.stop())
     elif action == "restart":
@@ -255,7 +268,7 @@ async def api_profile_action(request: web.Request) -> web.Response:
         if members is None:
             raise web.HTTPNotFound(text=f"profil inconnu : {name}")
     if action == "start":
-        asyncio.create_task(app_daemon.supervisor.start_sequence(members))
+        asyncio.create_task(app_daemon.supervisor.start_sequence(members, to_replace(request)))
     elif action == "stop":
         asyncio.create_task(app_daemon.supervisor.stop_sequence(members))
     else:
@@ -474,6 +487,8 @@ async def on_startup(app: web.Application) -> None:
     app_daemon: Daemon = app["daemon"]
     app_daemon.session = aiohttp.ClientSession()
     await app_daemon.chat.start()
+    # Before the first page: it takes 2 s, and only when the model has changed.
+    print(f"[terminal] portrait : {await asyncio.to_thread(portrait.refresh)}", flush=True)
     app["sampler_task"] = asyncio.create_task(app_daemon.sample_loop())
 
 

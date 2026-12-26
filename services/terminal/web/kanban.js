@@ -3,6 +3,7 @@ import { html, useState, useEffect, useRef } from "/web/vendor/htm-preact.module
 import {
   Icon, Segmented, ConfirmButton, Empty, useStored, markUnsaved, toast, plural, fold,
 } from "/web/ui.js";
+import { Silk, isOrgan } from "/web/organs.js";
 
 // Les cinq colonnes, dans l'ordre du flux. La clé est le slug ASCII écrit dans
 // le fichier ; le libellé est ce que la console montre.
@@ -143,7 +144,7 @@ function TicketCard({ t, open, onDragStart, onOpen }) {
       <button type="button" class="tk-title" onClick=${(e) => { e.stopPropagation(); onOpen(); }}>${t.title}</button>
       <div class="tk-meta">
         <span>${t.id}</span>
-        ${t.service && html`<span class="chip">${t.service}</span>`}
+        ${t.service && html`<span class="tk-service">${isOrgan(t.service) && html`<${Silk} name=${t.service} />`}${t.service}</span>`}
         ${t.priority && t.priority !== "normale" && html`<span class=${`chip ${t.priority === "haute" ? "err" : ""}`}>${t.priority}</span>`}
         ${drafts.has(t.id) && html`<span class="chip warn">brouillon</span>`}
       </div>

@@ -27,12 +27,21 @@ const paint = () => {
 paint();
 system.addEventListener("change", paint);
 
-export function setTheme(value) {
+/** `from` is the button of the choice: the new theme opens from it, like an iris. */
+export function setTheme(value, from) {
   if (value === pref) return;
   pref = value;
   try { localStorage.setItem(KEY, value); } catch { /* not important */ }
-  if (document.startViewTransition && !calm.matches) document.startViewTransition(paint);
-  else paint();
+  if (document.startViewTransition && !calm.matches) {
+    const root = document.documentElement;
+    const box = from && from.getBoundingClientRect();
+    root.style.setProperty("--ix", box ? `${box.left + box.width / 2}px` : "50%");
+    root.style.setProperty("--iy", box ? `${box.top + box.height / 2}px` : "50%");
+    root.classList.add("iris");
+    const change = document.startViewTransition(paint);
+    change.ready.catch(() => {});  // a second click skips the first transition
+    change.finished.finally(() => root.classList.remove("iris")).catch(() => {});
+  } else paint();
   listeners.forEach((tell) => tell(value));
 }
 

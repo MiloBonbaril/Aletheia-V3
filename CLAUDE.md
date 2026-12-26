@@ -145,7 +145,10 @@ The services are in `services/<name>`. Their names come from a brain metaphor.
   `127.0.0.1:7420`. It starts, stops, rebuilds and monitors each service, and it keeps a buffer of
   2000 log lines for each one in memory. `services.toml` is the manifest: it declares the command,
   the group, the start order, the named profiles and the text files that the `Config` tab edits.
-  The console has four tabs: `Services`, `Chat`, `Kanban` and `Config`. The `Config` tab writes the
+  The console has five tabs: `Services`, `Chat`, `Avatar`, `Kanban` and `Config`. The `Services`
+  tab opens on a scene: Aletheia in the middle, drawn by a light copy of the engine of
+  `../2D_Aletheia` (`portrait.py`, `docs/adr/0011`), and the services around her. A new service needs
+  a role, an organ and a silk in `web/organs.js`. The `Config` tab writes the
   three prompt files of `lobe_frontal`, and it has one switch for each sound of `SOUNDBOARD.toml`. The `Kanban` tab has two boards: `Tickets` reads and writes
   the `tickets/` folder, and `Issues` reads the GitHub issues through `gh`. Some manifest entries
   come in pairs that must never run together, because they share a device or a port:
@@ -153,8 +156,9 @@ The services are in `services/<name>`. Their names come from a brain metaphor.
   `llama-server-qwen`, `llama-server-bonsai`, `llama-server-luth`, `llama-server-aletheia`, `llama-server-aletheia-qwen` and `llama-server-aletheia-qwen-dpo` (port 8080). `llama-server-embed` (port 8082, GPU) serves the
   embeddings of the hippocampe and runs with all of them. `llama-server-lfm3-vl` (port 8081) runs with
   `llama-server-luth`, `llama-server-aletheia` or `llama-server-aletheia-qwen` and serves `io_yeux_lfm`. `llama-server-aletheia` serves the
-  LFM3 1.7B model with the Aletheia LoRA, `llama-server-aletheia-qwen` the Qwen3.5 4B model with the Aletheia LoRA (QAT Q4_K_M), `llama-server-aletheia-qwen-dpo` the same after DPO (candidate): set `TEMPERATURE=0.1` in the `.env` of `lobe_frontal` for them. `tests/test_terminal.py` checks the profiles against these
-  groups. The daemon kills every service when it
+  LFM3 1.7B model with the Aletheia LoRA, `llama-server-aletheia-qwen` the Qwen3.5 4B model with the Aletheia LoRA (QAT Q4_K_M), `llama-server-aletheia-qwen-dpo` the same after DPO (candidate): set `TEMPERATURE=0.1` in the `.env` of `lobe_frontal` for them. The key `takes` of
+  `services.toml` names the shared device, and the daemon refuses to start a service while another
+  one holds it. `tests/test_terminal.py` checks the profiles against these groups. The daemon kills every service when it
   stops, and it never restarts a crashed one. It reads the bus figures through the monitoring
   endpoint of NATS (`/varz`, `/connz`), never through a subscription. A `Chat` tab does the work of
   `io_text` from the browser: it is the only part that touches the bus, and it uses two topics only
