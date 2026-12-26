@@ -7,7 +7,7 @@ import os
 async def main():
     print("⌨️ Démarrage du service I/O Text...")
     try:
-        nc = await nats.connect("nats://localhost:4222")
+        nc = await nats.connect("nats://localhost:4222", name="io_text")
         print("✅ Connecté au système nerveux (NATS).")
     except Exception as e:
         print(f"❌ Erreur de connexion à NATS: {e}")
@@ -31,6 +31,8 @@ async def main():
             if text:
                 # Affichage du texte en cyan (\033[36m) pour le différencier
                 print(f"\033[36m{text}\033[0m", flush=True)
+            if data.get("sound"):
+                print(f"\033[36m🎺 {data['sound']}\033[0m", flush=True)
                 
             if is_last:
                 print("\n> ", end="", flush=True)

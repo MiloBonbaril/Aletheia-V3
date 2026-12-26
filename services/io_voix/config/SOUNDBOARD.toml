@@ -1,0 +1,73 @@
+# La soundboard d'Aletheia. io_voix relit ce fichier tout seul, en 5 s au plus.
+#
+# enabled = false ici : l'outil play_sound disparaît du prompt, il ne coûte plus aucun token.
+# enabled = false sur un son : seul ce son disparaît.
+#
+# Ajouter un son : dépose le fichier (mp3, wav, ogg, flac) dans services/io_voix/sounds/,
+# puis ajoute un bloc [[sound]].
+#   name         ce qu'Aletheia écrit pour le jouer. Court et unique.
+#   file         le fichier, dans sounds/. Il est coupé à 20 s.
+#   description  ce que le LLM lit : quel son, et quand le jouer. Chaque mot coûte des tokens.
+#   enabled      true par défaut.
+#   volume       1.0 par défaut. Les sons sont déjà ramenés au niveau de sa voix.
+enabled = true
+
+[[sound]]
+name = "skype"
+file = "skype.mp3"
+description = "sonnerie Skype, quand on te demande de chanter Skype"
+enabled = true
+
+[[sound]]
+name = "vine_boom"
+file = "vine_boom.mp3"
+description = "gros boum, après une révélation choc"
+enabled = true
+
+[[sound]]
+name = "bruh"
+file = "bruh.mp3"
+description = "« bruh » blasé, face à une bêtise"
+enabled = true
+
+[[sound]]
+name = "ah_denis"
+file = "ah_denis.mp3"
+description = "le « Ah ! » de Denis Brogniart, surprise"
+enabled = true
+
+[[sound]]
+name = "ba_dum_tss"
+file = "ba_dum_tss.mp3"
+description = "batterie, après une blague nulle"
+enabled = true
+
+[[sound]]
+name = "violon_triste"
+file = "violon_triste.mp3"
+description = "violon, pour se moquer d'une plainte"
+enabled = true
+
+[[sound]]
+name = "airhorn"
+file = "airhorn.mp3"
+description = "corne MLG, pour un exploit"
+enabled = true
+
+[[sound]]
+name = "fbi"
+file = "fbi.mp3"
+description = "« FBI, open up! », face à un propos suspect"
+enabled = true
+
+[[sound]]
+name = "erreur_windows"
+file = "erreur_windows.mp3"
+description = "erreur Windows XP, quand ça bugue"
+enabled = true
+
+[[sound]]
+name = "grillons"
+file = "grillons.mp3"
+description = "grillons, quand une blague tombe à plat"
+enabled = true

@@ -1,0 +1,505 @@
+# Manifest of the terminal daemon. This file is the only source of truth for the
+# services that the daemon starts, stops and monitors.
+#
+# The order of the [[service]] blocks is the start order. "Start all" follows it.
+#
+# Fields:
+#   name        the identity of the service, unique
+#   group       the group in the sidebar of the console
+#   kind        "process" (a child of the daemon) or "docker" (a compose stack)
+#   cwd         the working directory, relative to the root of the repository
+#   cmd         the command line, as a list of arguments (kind = "process" only).
+#               `{python}` becomes the interpreter of the venv at the repository root.
+#   log_file    an optional log file to read instead of the output of the process
+#   rebuild     an optional command that rebuilds the service
+#   stale_src   an optional source directory. The console shows a "stale" badge
+#               when a file in it is newer than the first item of cmd.
+#   ready_tcp   an optional "host:port". The start sequence waits for the port.
+#   env         an optional [service.env] table. These variables go into the
+#               environment of the process, above the environment of the daemon.
+#   depends_on  documentation only. The daemon does not apply it.
+#   takes       an optional name of a device that the service takes for itself (a port,
+#               the speaker). Two services that take the same one never run together:
+#               the daemon refuses the second one, and the console offers the exchange.
+#   note        a free remark that the console shows on the card
+#   ui          an optional URL of the web page of the service, on the loopback
+#               interface. The Avatar tab of the console shows the page of io_visage.
+
+[[service]]
+name = "nats"
+group = "Infra"
+kind = "docker"
+cwd = "."
+depends_on = []
+
+[[service]]
+name = "datastores"
+group = "Infra"
+kind = "docker"
+cwd = "services/hippocampe"
+depends_on = []
+note = "PostgreSQL and Qdrant"
+
+[[service]]
+name = "llama-server"
+group = "Cognition"
+kind = "process"
+takes = "port-8080"
+cwd = "."
+depends_on = []
+ready_tcp = "127.0.0.1:8080"
+note = "Gemma-4 12B QAT with an MTP draft model."
+cmd = [
+  "/home/milo/.local/bin/llama-server",
+  "-m", "/mnt/forge/ai/models/Gemma-4/MTP-QAT-12B/gemma-4-12B-it-qat-UD-Q4_K_XL.gguf",
+  "--model-draft", "/mnt/forge/ai/models/Gemma-4/MTP-QAT-12B/mtp-gemma-4-12B-it.gguf",
+  "--mmproj", "/mnt/forge/ai/models/Gemma-4/MTP-QAT-12B/mmproj-BF16.gguf",
+  "--spec-type", "draft-mtp",
+  "--spec-draft-n-max", "4",
+  "-c", "15000",
+  "-ctk", "q4_0",
+  "-ctv", "q4_0",
+  "-ngl", "999",
+  "--host", "127.0.0.1",
+  "--port", "8080",
+  "-fa", "on",
+  "--parallel", "1",
+  "-b", "2048",
+  "-ub", "1024",
+  "--temp", "1",
+  "--top_p", "0.95",
+  "--top_k", "64",
+  "--repeat_penalty", "1.0",
+  "--chat-template-file", "/mnt/forge/ai/models/Gemma-4/MTP-QAT-12B/chat_template.jinja",
+  "-ngld", "999",
+  "--jinja",
+]
+
+[[service]]
+name = "llama-server-qwen"
+group = "Cognition"
+kind = "process"
+takes = "port-8080"
+cwd = "."
+depends_on = []
+ready_tcp = "127.0.0.1:8080"
+note = "Qwen3.5 4B Q6_K with the MTP layers of the GGUF as the draft, no thinking. Do not start it with llama-server."
+cmd = [
+  "/home/milo/.local/bin/llama-server",
+  "-m", "/home/milo/Forge/ai/models/Qwen3.5/4B/Qwen3.5-4B-Q6_K.gguf",
+  "--spec-type", "draft-mtp",
+  "--spec-draft-n-max", "6",
+  "-ngl", "all",
+  "-c", "32768",
+  "-fa", "on",
+  "-ctk", "q8_0",
+  "-ctv", "q8_0",
+  "-b", "2048",
+  "-ub", "512",
+  "-np", "1",
+  "--reasoning", "off",
+  "--chat-template-kwargs", '{"enable_thinking":false}',
+  "--temp", "0.7",
+  "--top-p", "0.8",
+  "--top-k", "20",
+  "--min-p", "0.0",
+  "--presence-penalty", "1.5",
+  "--repeat-penalty", "1.0",
+  "--host", "127.0.0.1",
+  "--port", "8080",
+]
+
+[[service]]
+name = "llama-server-bonsai"
+group = "Cognition"
+kind = "process"
+takes = "port-8080"
+cwd = "."
+depends_on = []
+ready_tcp = "127.0.0.1:8080"
+note = "Ternary Bonsai 2 27B PQ2_0 on the prism-ml fork of llama.cpp. Test only. Do not start it with another llama-server."
+cmd = [
+  "/home/milo/Forge/dev/tools/prism-ml/llama.cpp/build/bin/llama-server",
+  "-m", "/home/milo/Forge/ai/models/Bonsai 2/27B/Ternary-Bonsai-2-27B-PQ2_0.gguf",
+  "--mmproj", "/home/milo/Forge/ai/models/Bonsai 2/27B/Ternary-Bonsai-2-27B-mmproj-Q8_0.gguf",
+  "-ngl", "99",
+  "-fa", "on",
+  "-c", "16384",
+  "-np", "1",
+  "--jinja",
+  "--reasoning", "auto",
+  "--temp", "0.7",
+  "--top-p", "0.80",
+  "--top-k", "20",
+  "--min-p", "0.0",
+  "--presence-penalty", "1.5",
+  "--repeat-penalty", "1.0",
+  "--cache-prompt",
+  "--image-max-tokens", "1024",
+  "--host", "127.0.0.1",
+  "--port", "8080",
+]
+
+# LFM3 1.7B with the Aletheia LoRA V2 (LLM_RESEARCH, 2026-11-15), merged and quantized to Q8_0.
+# The GGUF holds the sampling of Liquid: temp 0.1, top_k 50, repeat penalty 1.1. lobe_frontal
+# sends its own temperature and top_p, thus set TEMPERATURE=0.1 in services/lobe_frontal/.env.
+# There is no mmproj: for the vision, start llama-server-lfm3-vl and io_yeux_lfm with it.
+[[service]]
+name = "llama-server-aletheia"
+group = "Cognition"
+kind = "process"
+takes = "port-8080"
+cwd = "."
+depends_on = []
+ready_tcp = "127.0.0.1:8080"
+note = "LFM3 1.7B + LoRA Aletheia V2, Q8_0. Set TEMPERATURE=0.1 in the .env of lobe_frontal. Do not start it with another server on port 8080."
+cmd = [
+  "/home/milo/.local/bin/llama-server",
+  "-m", "/mnt/forge/dev/LLM_RESEARCH/train/out/lfm3-aletheia-v2/gguf/aletheia-Q8_0.gguf",
+  "-ngl", "all",
+  "-c", "32768",
+  "-fa", "on",
+  "-np", "1",
+  "--jinja",
+  "--host", "127.0.0.1",
+  "--port", "8080",
+]
+
+# Qwen3.5 4B with the Aletheia LoRA (LLM_RESEARCH, 2026-11-18), trained with QAT for this exact
+# Q4_K_M file (llama-quantize without imatrix). Thinking stays on: lobe_frontal sends
+# enable_thinking, TEMPERATURE=0.1 and TOP_P=0.95 from its .env, the values of the evals.
+# No MTP draft: the MTP head of the GGUF is the one of the base model, it accepts 34 % of the
+# drafted tokens only, and the first word comes later (0.80 s instead of 0.67 s).
+# No mmproj: for the vision, start llama-server-lfm3-vl and io_yeux_lfm with it.
+[[service]]
+name = "llama-server-aletheia-qwen"
+group = "Cognition"
+kind = "process"
+takes = "port-8080"
+cwd = "."
+depends_on = []
+ready_tcp = "127.0.0.1:8080"
+note = "Qwen3.5 4B + LoRA Aletheia, QAT Q4_K_M. Set TEMPERATURE=0.1 in the .env of lobe_frontal. Do not start it with another server on port 8080."
+cmd = [
+  "/home/milo/.local/bin/llama-server",
+  "-m", "/mnt/forge/dev/LLM_RESEARCH/train/out/qwen35-aletheia/gguf/aletheia-Q4_K_M.gguf",
+  "-ngl", "all",
+  "-c", "32768",
+  "-fa", "on",
+  "-np", "1",
+  "--jinja",
+  "--temp", "0.1",
+  "--host", "127.0.0.1",
+  "--port", "8080",
+]
+
+# The same model after two DPO rounds on the SFT (LLM_RESEARCH, 2026-11-23, candidate): it keeps
+# silent between humans and obeys "tais-toi" more often, calls set_mood and get_from_memory more
+# often. Same Q4_K_M export without imatrix, same settings as llama-server-aletheia-qwen.
+# Speculative decoding with the MTP head built into the file. The head is retrained on the outputs
+# of this model (LLM_RESEARCH train/mtp_train.py, 2026-12-04); the rest of the file is identical to
+# aletheia-dpo2-Q4_K_M.gguf, and the outputs without MTP are the same. On 60 eval-v2 turns
+# (train/mtp_bench.py, same session): 182 tok/s without MTP, 254 with the original head (n-max 2),
+# 304 with the retrained head at n-max 4 (+20 %). n-max 3 gives 299, 2 gives 294, 5 gives 283.
+# Since 2026-12-08 the file is DPO tour 2 + 200 RL steps (GRPO, action reward then pairwise duels
+# judged by d1.3-ultra; LLM_RESEARCH train/out/rl/rl2), same export and same MTP head r1. Held-out
+# eval vs the DPO file: 85 % right action vs 77 %, get_from_memory 80 % vs 74 %, stay_silent 83 %
+# vs 93 %. Smoke test: 246 tok/s, 48/96 drafts accepted (single reply).
+# Roll back: aletheia-dpo2-mtp-r1-Q4_K_M.gguf (LLM_RESEARCH train/out/dpo2/run/gguf), same flags.
+[[service]]
+name = "llama-server-aletheia-qwen-dpo"
+group = "Cognition"
+kind = "process"
+takes = "port-8080"
+cwd = "."
+depends_on = []
+ready_tcp = "127.0.0.1:8080"
+note = "Qwen3.5 4B + LoRA Aletheia + DPO tour 2 + RL (rl2), Q4_K_M. Set TEMPERATURE=0.1 in the .env of lobe_frontal. Do not start it with another server on port 8080."
+cmd = [
+  "/home/milo/.local/bin/llama-server",
+  "-m", "/mnt/forge/dev/LLM_RESEARCH/train/out/rl/rl2/gguf/aletheia-rl2-mtp-r1-Q4_K_M.gguf",
+  "-ngl", "all",
+  "-c", "32768",
+  "-fa", "on",
+  "-np", "1",
+  "--jinja",
+  "--temp", "0.1",
+  "--spec-type", "draft-mtp",
+  "--spec-draft-n-max", "4",
+  "--host", "127.0.0.1",
+  "--port", "8080",
+]
+
+# The two entries below run together: Luth on 8080 for lobe_frontal, LFM3-VL on 8081 for
+# io_yeux_lfm. The sampling comes from the general.sampling keys of each GGUF file.
+
+[[service]]
+name = "llama-server-luth"
+group = "Cognition"
+kind = "process"
+takes = "port-8080"
+cwd = "."
+depends_on = []
+ready_tcp = "127.0.0.1:8080"
+note = "Luth 2 2B Q6_K: the conversation and the tool calling. Start it with llama-server-lfm3-vl, not with another server on port 8080."
+cmd = [
+  "/home/milo/.local/bin/llama-server",
+  "-m", "/mnt/forge/ai/models/Luth/Luth-2-2B-Q6_K.gguf",
+  "-ngl", "all",
+  "-c", "32768",
+  "-fa", "on",
+  "-np", "1",
+  "--jinja",
+  "--host", "127.0.0.1",
+  "--port", "8080",
+]
+
+[[service]]
+name = "llama-server-lfm3-vl"
+group = "Cognition"
+kind = "process"
+cwd = "."
+depends_on = []
+ready_tcp = "127.0.0.1:8081"
+note = "LFM3-VL 2B QAD Q4_0 with the mmproj, on port 8081: the screen descriptions of io_yeux_lfm only."
+cmd = [
+  "/home/milo/.local/bin/llama-server",
+  "-m", "/mnt/forge/ai/models/Liquid/VL-2B/LFM3-VL-2B-QAD-Q4_0.gguf",
+  "--mmproj", "/mnt/forge/ai/models/Liquid/VL-2B/mmproj-LFM3-VL-2B-BF16.gguf",
+  "-ngl", "all",
+  "-c", "8192",
+  "-fa", "on",
+  "-np", "1",
+  "--jinja",
+  "--host", "127.0.0.1",
+  "--port", "8081",
+]
+
+[[service]]
+name = "cortex"
+group = "Cognition"
+kind = "process"
+cwd = "services/cortex"
+cmd = ["target/release/cortex"]
+rebuild = ["cargo", "build", "--release"]
+stale_src = "src"
+depends_on = ["nats"]
+
+[[service]]
+name = "lobe_frontal"
+group = "Cognition"
+kind = "process"
+cwd = "services/lobe_frontal"
+cmd = ["{python}", "main.py"]
+log_file = "lobe_frontal.log"
+depends_on = ["nats", "llama-server", "hippocampe"]
+note = "Textual TUI. The console reads the log file, not the screen."
+
+# The encoder of the RAG memory, on the GPU (-ngl all): approximately 4 ms for one query, against
+# 15 to 30 ms on the CPU, with 734 MiB of VRAM. "-ngl 0" was not a pure CPU path: it already held
+# 646 MiB of VRAM and ran the long inputs on CUDA. The float16 risk of this model was measured:
+# no NaN. See docs/adr/0008-embeddinggemma-2-par-llama-server.md (amendment of 2026-12-25).
+[[service]]
+name = "llama-server-embed"
+group = "Cognition"
+kind = "process"
+cwd = "."
+depends_on = []
+ready_tcp = "127.0.0.1:8082"
+note = "EmbeddingGemma 2 Q8_0 on the GPU, port 8082: the embeddings of the hippocampe only."
+cmd = [
+  "/home/milo/.local/bin/llama-server",
+  "-m", "/mnt/forge/ai/models/EmbeddingGemma-2/embeddinggemma-2-Q8_0.gguf",
+  "--embedding",
+  "--pooling", "mean",
+  "-ngl", "all",
+  "-c", "2048",
+  "-b", "2048",
+  "-ub", "2048",
+  "--threads", "8",
+  "--host", "127.0.0.1",
+  "--port", "8082",
+]
+
+[[service]]
+name = "hippocampe"
+group = "Cognition"
+kind = "process"
+cwd = "services/hippocampe"
+cmd = ["{python}", "main.py"]
+depends_on = ["nats", "datastores", "llama-server-embed"]
+
+[[service]]
+name = "limbic"
+group = "Cognition"
+kind = "process"
+cwd = "services/limbic"
+cmd = ["{python}", "main.py"]
+depends_on = ["nats"]
+
+[[service]]
+name = "io_oreilles"
+group = "Entrées/sorties"
+kind = "process"
+takes = "audio-input"
+cwd = "services/io_oreilles"
+cmd = ["target/release/io_oreilles"]
+rebuild = ["cargo", "build", "--release", "--features", "cuda"]
+stale_src = "src"
+depends_on = ["nats"]
+note = "Local microphone."
+
+[[service]]
+name = "io_oreilles_discord"
+group = "Entrées/sorties"
+kind = "process"
+takes = "audio-input"
+cwd = "services/io_oreilles"
+cmd = ["target/release/io_oreilles", "--discord"]
+rebuild = ["cargo", "build", "--release", "--features", "cuda"]
+stale_src = "src"
+depends_on = ["nats", "io_discord"]
+note = "Discord audio. Do not start it with io_oreilles."
+
+[[service]]
+name = "io_voix"
+group = "Entrées/sorties"
+kind = "process"
+takes = "speaker"
+cwd = "services/io_voix"
+cmd = ["{python}", "main.py"]
+depends_on = ["nats"]
+note = "Local playback on. Reference voice: Unicorn (fr-FR)."
+
+  [service.env]
+  A8_VOICE_WAV = "voices/Default - Unicorn_unselect_01_fr-FR_dubbed.mp3"
+  A8_VOICE_TEXT = "Je bosse sur un nouveau numéro où j'enveloppe un spectateur de flammes éthérées. J'ai pas encore trouvé comment faire sans immoler quelqu'un, mais j'y suis presque. Sûrement..."
+
+[[service]]
+name = "io_voix_muet"
+group = "Entrées/sorties"
+kind = "process"
+takes = "speaker"
+cwd = "services/io_voix"
+cmd = ["{python}", "main.py"]
+depends_on = ["nats"]
+note = "No local playback: the audio goes to NATS only. Do not start it with io_voix."
+
+  [service.env]
+  A8_VOICE_WAV = "voices/Default - Unicorn_unselect_01_fr-FR_dubbed.mp3"
+  A8_VOICE_TEXT = "Je bosse sur un nouveau numéro où j'enveloppe un spectateur de flammes éthérées. J'ai pas encore trouvé comment faire sans immoler quelqu'un, mais j'y suis presque. Sûrement..."
+  MUTE_LOCAL_PLAYBACK = "1"
+
+[[service]]
+name = "io_discord"
+group = "Entrées/sorties"
+kind = "process"
+cwd = "services/io_discord"
+cmd = ["{python}", "bot.py"]
+depends_on = ["nats"]
+
+[[service]]
+name = "io_visage"
+group = "Entrées/sorties"
+kind = "process"
+cwd = "../2D_Aletheia"
+cmd = ["{python}", "server/avatar_server.py", "--nats", "nats://localhost:4222"]
+ready_tcp = "127.0.0.1:7430"
+ui = "http://127.0.0.1:7430/"
+depends_on = ["nats"]
+note = "2D avatar, code in ../2D_Aletheia. The Avatar tab shows it. OBS browser source: http://127.0.0.1:7430/obs?view=bust"
+
+[[service]]
+name = "io_yeux"
+group = "Entrées/sorties"
+kind = "process"
+takes = "screen"
+cwd = "services/io_yeux"
+cmd = ["{python}", "main.py"]
+depends_on = ["nats", "llama-server"]
+note = "Screen capture. In no profile: start it by hand, stop it to pause the capture."
+
+[[service]]
+name = "io_yeux_lfm"
+group = "Entrées/sorties"
+kind = "process"
+takes = "screen"
+cwd = "services/io_yeux"
+cmd = ["{python}", "main.py"]
+depends_on = ["nats", "llama-server-lfm3-vl"]
+note = "io_yeux on LFM3-VL, port 8081. In no profile. Do not start it with io_yeux."
+
+  [service.env]
+  IO_YEUX_LLAMA_URL = "http://127.0.0.1:8081/v1/chat/completions"
+
+[[service]]
+name = "io_text"
+group = "Entrées/sorties"
+kind = "process"
+cwd = "services/io_text"
+cmd = ["{python}", "main.py"]
+depends_on = ["nats"]
+note = "An interactive editor. Start it in your own terminal, not here."
+
+[[service]]
+name = "benchmark"
+group = "Outillage"
+kind = "process"
+cwd = "services/benchmark"
+cmd = ["{python}", "main.py"]
+depends_on = ["nats"]
+
+# Profiles: named subsets. The daemon starts them in the order of this file.
+
+[profile.complet]
+services = ["nats", "datastores", "llama-server", "cortex", "llama-server-embed", "hippocampe", "limbic", "lobe_frontal", "io_oreilles", "io_voix", "io_visage"]
+
+[profile."sans-vocal"]
+services = ["nats", "datastores", "llama-server", "cortex", "llama-server-embed", "hippocampe", "limbic", "lobe_frontal"]
+
+[profile.discord]
+services = ["nats", "datastores", "llama-server", "cortex", "llama-server-embed", "hippocampe", "limbic", "lobe_frontal", "io_discord", "io_oreilles_discord", "io_voix_muet", "io_visage"]
+
+[profile.infra]
+services = ["nats", "datastores", "llama-server"]
+
+# Text files that the Config tab of the console edits. The daemon writes no other
+# path: the API names a file by `name`, never by a path from the browser.
+#   service     the service that reads the file
+#   hot_reload  true when the service follows the file on disk. The console then
+#               offers no restart. Default false: a restart is the safe answer.
+
+[[config_file]]
+name = "PERSONA.md"
+path = "services/lobe_frontal/config/PERSONA.md"
+service = "lobe_frontal"
+hot_reload = true
+note = "Who Aletheia is: the character, the voice and the limits."
+
+[[config_file]]
+name = "MEMORY.md"
+path = "services/lobe_frontal/config/MEMORY.md"
+service = "lobe_frontal"
+hot_reload = true
+note = "The permanent knowledge, in the <core_memory> section of the prompt."
+
+[[config_file]]
+name = "USER.md"
+path = "services/lobe_frontal/config/USER.md"
+service = "lobe_frontal"
+hot_reload = true
+note = "Who speaks to her, in the <users> section of the prompt."
+
+[[config_file]]
+name = "VOCABULARY.txt"
+path = "services/io_oreilles/config/VOCABULARY.txt"
+service = "io_oreilles"
+hot_reload = true
+note = "The words that the STT must recognize: one term on each line. io_oreilles and io_oreilles_discord read it again at the next segment."
+
+[[config_file]]
+name = "SOUNDBOARD.toml"
+path = "services/io_voix/config/SOUNDBOARD.toml"
+service = "io_voix"
+hot_reload = true
+note = "The sounds of the play_sound tool. The audio files are in services/io_voix/sounds/."

@@ -1,0 +1,5 @@
+# CMake lit CUDAARCHS comme valeur par défaut de CMAKE_CUDA_ARCHITECTURES quand ggml compile
+# son backend CUDA. 120 = RTX 5070 Ti (Blackwell). Une seule architecture raccourcit la
+# compilation des noyaux CUDA de plusieurs minutes.
+[env]
+CUDAARCHS = "120"

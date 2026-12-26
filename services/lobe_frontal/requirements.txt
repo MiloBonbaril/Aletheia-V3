@@ -5,3 +5,5 @@ python-dotenv
 openai
 mistralai
 httpx
+textual
+rich

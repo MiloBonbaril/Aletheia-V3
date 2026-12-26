@@ -37,3 +37,21 @@ nats-data/
 *.log
 
 services/io_voix/models
+
+# Mesures brutes du banc d'eval (spécifiques à la machine, pas au dépôt)
+services/lobe_frontal/eval/results/
+# Dump d'historique réel : conversations Discord de tiers, dépôt public
+services/lobe_frontal/eval/fixtures/
+# Données synthétiques : vrais pseudos, vrais souvenirs, dépôt public
+services/lobe_frontal/synth/out/
+*.bak
+
+# Mode debug de io_yeux : captures et réponses brutes, non masquées
+services/io_yeux/debug/
+
+# Portrait vivant de la console : copie construite depuis ../2D_Aletheia
+services/terminal/web/aletheia/
+services/terminal/web/aletheia.new/
+
+# Sons de la soundboard : des mèmes sous droits, dépôt public
+services/io_voix/sounds/
