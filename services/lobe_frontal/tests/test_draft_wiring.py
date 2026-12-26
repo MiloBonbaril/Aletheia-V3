@@ -284,12 +284,165 @@ def test_a_tool_call_of_a_draft_runs_only_after_the_adoption(lobe, monkeypatch):
         llm.scripts = [[chunk(tool=("set_mood", '{"emotion": "joie", "intensity": 1}'), finish="tool_calls"), None],
                        text("Youpi !")]
         await draft(bus)
+        # Le pas suivant est déjà prêt, mais l'humeur n'a pas bougé.
+        assert llm.log == ["open-0", "close-0", "open-1", "close-1"]
         assert moods == [] and bus.published == [] and lobe.tui_app.output == []
         await bus.emit("cortex.prompt", message("f1"))
         assert moods == [{"emotion": "joie", "intensity": 1}]
-        assert llm.log == ["open-0", "close-0", "open-1"]
+        assert len(llm.streams) == 2
         assert llm.requests[1][0][-1]["role"] == "tool"
         assert fragments(bus)[0] == (0, "Youpi !", False)
+
+    play(lobe, monkeypatch, scenario)
+
+
+def tool_step(name, args):
+    return [chunk(tool=(name, json.dumps(args)), finish="tool_calls"), None]
+
+
+def with_memory(bus, answer="Biscotte"):
+    """hippocampe.rag.query répond ; rend la liste des requêtes reçues."""
+    queries, request = [], bus.request
+
+    async def reply(subject, data, timeout=None):
+        if subject != "hippocampe.rag.query":
+            return await request(subject, data, timeout)
+        queries.append(json.loads(data)["prompt"])
+        return SimpleNamespace(data=json.dumps({"result": answer}).encode())
+
+    bus.request = reply
+    return queries
+
+
+def test_a_memory_read_of_a_draft_serves_the_turn(lobe, monkeypatch):
+    async def scenario(bus, llm):
+        queries = with_memory(bus)
+        llm.scripts = [tool_step("get_from_memory", {"prompt": "chat de Lina"}), text("Biscotte", " !")]
+        await draft(bus)
+        assert queries == ["chat de Lina"] and bus.published == []
+        await bus.emit("cortex.prompt", message("f1"))
+        assert queries == ["chat de Lina"]  # lu une seule fois
+        assert len(llm.streams) == 2 and all(s.closed for s in llm.streams)
+        assert llm.requests[1][0][-1]["content"] == "Biscotte"
+        assert fragments(bus) == [(0, "Biscotte !", False), (1, "", True)]
+        assert history(bus) == [("user", "[vocal] Milo: salut"), ("tool", "Biscotte"), ("assistant", "Biscotte !")]
+
+    play(lobe, monkeypatch, scenario)
+
+
+def test_a_memory_that_answers_after_the_final_still_serves_the_turn(lobe, monkeypatch):
+    """Le cas courant : le premier pas finit autour du message final."""
+    async def scenario(bus, llm):
+        answer, request, asked = asyncio.Event(), bus.request, []
+
+        async def reply(subject, data, timeout=None):
+            if subject != "hippocampe.rag.query":
+                return await request(subject, data, timeout)
+            asked.append(subject)
+            await answer.wait()
+            return SimpleNamespace(data=b'{"result": "Biscotte"}')
+
+        bus.request = reply
+        llm.scripts = [tool_step("get_from_memory", {"prompt": "chat"}), text("Biscotte !")]
+        await draft(bus)
+        await bus.emit("cortex.prompt", message("f1"))
+        assert len(llm.streams) == 1  # le tour attend la même lecture que le brouillon
+        answer.set()
+        await settle()
+        assert len(asked) == 1 and len(llm.streams) == 2
+        assert [m["role"] for m in llm.requests[1][0][-3:]] == ["user", "assistant", "tool"]
+        assert fragments(bus)[0] == (0, "Biscotte !", False)
+
+    play(lobe, monkeypatch, scenario)
+
+
+def test_the_next_step_of_a_draft_is_the_request_of_a_normal_turn(lobe, monkeypatch):
+    requests = []
+
+    def scripts():
+        return [tool_step("get_from_memory", {"prompt": "chat"}), text("Biscotte !")]
+
+    async def drafted(bus, llm):
+        with_memory(bus)
+        llm.scripts = scripts()
+        await draft(bus)
+        await bus.emit("cortex.prompt", message("f1"))
+        requests.append(llm.requests)
+
+    async def normal(bus, llm):
+        with_memory(bus)
+        llm.scripts = scripts()
+        await bus.emit("cortex.prompt", message("f1"))
+        await bus.emit("hippocampe.context.ready", {"correlation_id": "f1", "history": [], "rag_results": ""})
+        requests.append(llm.requests)
+
+    # Même horodatage dans les deux : seule la seconde courante les distinguerait.
+    build = lobe.PromptBuilder.build
+    monkeypatch.setattr(lobe.PromptBuilder, "build", lambda self, *a, **k: build(self, *a, **{**k, "now_ms": 0}))
+    play(lobe, monkeypatch, drafted)
+    monkeypatch.setattr(lobe, "interface", Llm())
+    play(lobe, monkeypatch, normal)
+    assert len(requests[0]) == 2 and requests[0] == requests[1]
+
+
+def test_an_unexpected_tool_result_drops_the_next_step(lobe, monkeypatch):
+    async def set_mood(**kwargs):
+        return ""  # NATS coupé
+
+    monkeypatch.setitem(lobe.available_functions, "set_mood", set_mood)
+
+    async def scenario(bus, llm):
+        llm.scripts = [tool_step("set_mood", {"emotion": "joie", "intensity": 1}),
+                       [chunk("Faux.")],  # génère encore à l'adoption
+                       text("Vrai.")]
+        await draft(bus)
+        await bus.emit("cortex.prompt", message("f1"))
+        assert llm.log == ["open-0", "close-0", "open-1", "close-1", "open-2"]
+        assert llm.requests[2][0][-1]["content"] == ""
+        assert fragments(bus)[0] == (0, "Vrai.", False)
+
+    play(lobe, monkeypatch, scenario)
+
+
+@pytest.mark.parametrize("name, args", [("save_to_memory", {"text": "x"}), ("stay_silent", {}),
+                                        ("play_sound", {"name": "skype"}), ("inconnu", {})])
+def test_a_tool_with_an_effect_stops_the_draft_at_its_first_step(name, args, lobe, monkeypatch):
+    async def scenario(bus, llm):
+        llm.scripts = [tool_step(name, args), text("Voilà.")]
+        await draft(bus)
+        assert llm.log == ["open-0", "close-0"] and bus.published == []
+        await bus.emit("cortex.prompt", message("f1"))
+        assert len(llm.streams) == (1 if name == "stay_silent" else 2)
+
+    play(lobe, monkeypatch, scenario)
+
+
+def test_a_wrong_draft_dies_during_its_next_step(lobe, monkeypatch):
+    moods = []
+
+    async def set_mood(**kwargs):
+        moods.append(kwargs)
+        return lobe.MOOD_UPDATED
+
+    monkeypatch.setitem(lobe.available_functions, "set_mood", set_mood)
+
+    async def scenario(bus, llm):
+        llm.scripts = [tool_step("set_mood", {"emotion": "joie", "intensity": 1}), [chunk("Faux.")], text("Bien.")]
+        await draft(bus)
+        await bus.emit("cortex.prompt", message("f1", "Milo: salut toi"))
+        assert llm.log == ["open-0", "close-0", "open-1", "close-1"]
+        await bus.emit("hippocampe.context.ready", {"correlation_id": "f1", "history": []})
+        assert fragments(bus)[0] == (0, "Bien.", False) and moods == []
+
+    play(lobe, monkeypatch, scenario)
+
+
+def test_a_failed_next_step_gives_the_usual_second_inference(lobe, monkeypatch):
+    async def scenario(bus, llm):
+        llm.scripts = [tool_step("set_mood", {"emotion": "joie", "intensity": 1}), [RuntimeError("503")], text("Bien.")]
+        await draft(bus)
+        await bus.emit("cortex.prompt", message("f1"))
+        assert len(llm.streams) == 3 and fragments(bus)[0] == (0, "Bien.", False)
 
     play(lobe, monkeypatch, scenario)
 

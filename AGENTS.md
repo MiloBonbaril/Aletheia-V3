@@ -60,7 +60,8 @@ The services are in `services/<name>`. Their names come from a brain metaphor.
   only when the date changes. The `Config` tab of `services/terminal` edits the three files.
   On `cortex.prompt.draft`, it starts the inference before the turn of speech ends, with no side
   effect. It uses the result only when the final `cortex.prompt` has the same text
-  (`src/draft_turn.py`). Between two turns, it warms the prompt cache of llama-server
+  (`src/draft_turn.py`). When the draft calls `get_from_memory` or `set_mood`, it also starts the
+  second inference: it reads the memory, but the mood changes only in the real turn. Between two turns, it warms the prompt cache of llama-server
   (`src/cache_warmer.py`).
   - The inference goes to a local llama.cpp server through `OpenAI/interface.py`. `main.py` selects
     this interface at import time. The `Groq/` and `Mistral/` interfaces and the `INTERFACE`

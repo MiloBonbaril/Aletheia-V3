@@ -4,10 +4,16 @@ Le cortex publie `cortex.prompt.draft` pendant le silence qui peut finir le tour
 `cortex.prompt` final environ 450 ms plus tard. Quand les deux ont le même texte (environ 7 fois
 sur 10), la réponse est déjà en route : le tour l'« adopte » et reprend son flux.
 
-Règle : un brouillon n'a aucun effet. Il ne publie rien, n'écrit rien dans l'historique, n'exécute
-aucun outil et n'affiche rien dans la TUI. Il tient seulement le slot d'inférence
+Règle : un brouillon n'a aucun effet. Il n'écrit rien dans l'historique, ne change ni l'humeur ni
+la mémoire et n'affiche rien dans la TUI. Il tient seulement le slot d'inférence
 (INFERENCE_SEMAPHORE) et garde les chunks du flux en mémoire. À sa mort, le flux HTTP se ferme
 avant que le slot se libère, donc llama-server rend son seul slot.
+
+Le pas suivant : une réponse qui passe par un outil coûte une deuxième inférence, 300 à 400 ms de
+plus (docs/audits/tool-turn-latency-2026-12-26.md). Quand le premier pas finit par des outils au
+résultat prévisible sans effet (`foresee` : une lecture de la mémoire, l'accusé fixe de set_mood),
+le brouillon ouvre aussi ce deuxième pas. Le tour exécute les outils pour de vrai, puis ne reprend
+le deuxième flux que si ses messages sont strictement les mêmes (Draft.next_stream).
 
 Le slot est libéré exactement une fois (Draft.release) : par le brouillon s'il meurt, par le tour
 qui l'a adopté sinon (Draft.slot).
@@ -22,6 +28,7 @@ import time
 from collections import deque
 
 from src import channels
+from src.tool_step import foresee_results, read_tool_step
 
 logger = logging.getLogger("LobeFrontal.DraftTurn")
 
@@ -63,35 +70,29 @@ def mismatch(draft: dict, final: dict) -> str | None:
     return None
 
 
-class Draft:
-    def __init__(self, data: dict, semaphore: asyncio.Semaphore, context: asyncio.Future):
-        self.data = data
-        self.semaphore = semaphore
-        self.context = context       # futur du hippocampe.context.ready du brouillon
-        self.started = time.monotonic()
-        self.prompt: str = ""
-        self.messages: list[dict] | None = None
+class Step:
+    """Un flux du LLM gardé en mémoire : on le lit pendant qu'il se remplit, ou après."""
+
+    def __init__(self):
         self.chunks: list = []
         self.error: Exception | None = None
-        self.finished = False        # le flux est lu jusqu'au bout
-        self.ready = asyncio.Event()    # messages construits, ou brouillon mort
+        self.finished = False           # le flux est lu jusqu'au bout
         self.arrived = asyncio.Event()  # un chunk de plus, ou la fin du flux
-        self.task: asyncio.Task | None = None
-        self.timer: asyncio.TimerHandle | None = None
-        self.claimed: dict | None = None  # le message final qui le reprendra
-        self.taken = False           # le worker l'a pris : il ne meurt plus
-        self.holds_slot = False
-        self.closed = False
-        self.revive = True           # relancer la préchauffe à sa mort
 
-    def release(self) -> None:
-        if self.holds_slot:
-            self.holds_slot = False
-            self.semaphore.release()
+    async def fill(self, open_stream, messages: list[dict]) -> None:
+        stream = await open_stream(messages)
+        try:
+            async for chunk in stream:
+                self.chunks.append(chunk)
+                self.arrived.set()
+        finally:
+            await stream.close()  # aussi à l'annulation : llama-server libère son slot
+        self.finished = True
+        self.arrived.set()
 
     async def stream(self):
-        """Le flux du brouillon : les chunks déjà reçus, puis les suivants au fil de l'eau, un
-        par un comme dans un flux en direct (le découpage en fragments en dépend).
+        """Les chunks déjà reçus, puis les suivants au fil de l'eau, un par un comme dans un flux
+        en direct (le découpage en fragments en dépend).
 
         Comme un flux en direct aussi, il rend la main à la boucle avant chaque chunk : sinon
         les tâches de fond du tour (l'écriture du message utilisateur) passeraient après
@@ -110,11 +111,63 @@ class Draft:
             self.arrived.clear()
             await self.arrived.wait()
 
-    async def aclose(self) -> None:
-        """Ferme le flux, puis rend le slot."""
+
+class Draft:
+    def __init__(self, data: dict, semaphore: asyncio.Semaphore, context: asyncio.Future):
+        self.data = data
+        self.semaphore = semaphore
+        self.context = context       # futur du hippocampe.context.ready du brouillon
+        self.started = time.monotonic()
+        self.prompt: str = ""
+        self.messages: list[dict] | None = None
+        self.first = Step()
+        self.ready = asyncio.Event()    # messages construits, ou brouillon mort
+        self.next: Step | None = None   # le pas après les outils, ouvert d'avance
+        self.next_messages: list[dict] | None = None
+        self.decided = asyncio.Event()  # on sait s'il y a un pas d'avance
+        self.task: asyncio.Task | None = None
+        self.timer: asyncio.TimerHandle | None = None
+        self.claimed: dict | None = None  # le message final qui le reprendra
+        self.taken = False           # le worker l'a pris : il ne meurt plus
+        self.holds_slot = False
+        self.closed = False
+        self.revive = True           # relancer la préchauffe à sa mort
+
+    def release(self) -> None:
+        if self.holds_slot:
+            self.holds_slot = False
+            self.semaphore.release()
+
+    @property
+    def error(self) -> Exception | None:
+        return self.first.error
+
+    def stream(self):
+        """Le flux du premier pas."""
+        return self.first.stream()
+
+    async def foreseen(self) -> dict[str, str]:
+        """Les résultats d'outils que le brouillon a déjà lus, par identifiant d'appel."""
+        await self.decided.wait()
+        return {m["tool_call_id"]: m["content"] for m in (self.next_messages or []) if m["role"] == "tool"}
+
+    async def next_stream(self, messages: list[dict]):
+        """Le flux du deuxième pas, si le brouillon l'a ouvert avec exactement ces messages. Sinon
+        None, et le flux d'avance est fermé : le tour garde le slot et ouvre le sien."""
+        await self.decided.wait()
+        if self.next is not None and self.next.error is None and self.next_messages == messages:
+            return self.next.stream()
+        await self._stop()
+        return None
+
+    async def _stop(self) -> None:
         if self.task is not None and not self.task.done():
             self.task.cancel()
             await asyncio.wait([self.task])
+
+    async def aclose(self) -> None:
+        """Ferme le flux, puis rend le slot."""
+        await self._stop()
         self.release()
 
     @contextlib.asynccontextmanager
@@ -129,9 +182,11 @@ class Draft:
 class DraftTurns:
     def __init__(self, semaphore: asyncio.Semaphore, warmer, pending_contexts: dict, build,
                  open_stream, enabled: bool = True, context_timeout: float = CONTEXT_TIMEOUT_SECONDS,
-                 lifetime: float = LIFETIME_SECONDS):
+                 lifetime: float = LIFETIME_SECONDS, foresee=None):
         """`build` : (message, contexte) → (prompt, messages). `open_stream` : coroutine
-        messages → flux du LLM. `pending_contexts` : correlation_id → futur du contexte."""
+        messages → flux du LLM. `pending_contexts` : correlation_id → futur du contexte.
+        `foresee` : coroutine (outil, arguments) → son résultat, obtenu SANS effet de bord, ou
+        None. Absente : le brouillon s'arrête au premier pas."""
         self.semaphore = semaphore
         self.warmer = warmer
         self.pending_contexts = pending_contexts
@@ -140,6 +195,7 @@ class DraftTurns:
         self.enabled = enabled
         self.context_timeout = context_timeout
         self.lifetime = lifetime
+        self.foresee = foresee
         self.current: Draft | None = None
         # correlation_id dont un context.ready tardif est normal (brouillons, finals adoptés).
         self.ignored: deque[str] = deque(maxlen=64)
@@ -227,19 +283,36 @@ class DraftTurns:
             draft.prompt, draft.messages = self.build(draft.data, context)
             draft.ready.set()
             self.warmer.invalidate()  # le brouillon prend le slot
-            stream = await self.open_stream(draft.messages)
-            try:
-                async for chunk in stream:
-                    draft.chunks.append(chunk)
-                    draft.arrived.set()
-            finally:
-                await stream.close()  # aussi à l'annulation : llama-server libère son slot
-            draft.finished = True
+            await draft.first.fill(self.open_stream, draft.messages)
         except Exception as e:
-            draft.error = e
+            draft.first.error = e
         finally:
             draft.ready.set()
-            draft.arrived.set()
+            draft.first.arrived.set()
+        if draft.first.finished:
+            await self._run_next(draft)
+
+    async def _run_next(self, draft: Draft) -> None:
+        """Ouvre le pas après les outils quand leurs résultats se connaissent d'avance. Un échec
+        ici ne coûte que l'avance : le premier pas reste bon."""
+        messages = list(draft.messages)  # le tour adopté ajoute les siens à draft.messages
+        try:
+            step = read_tool_step(draft.first.chunks) if self.foresee else None
+            results = await foresee_results(step, self.foresee) if step else None
+            if results is not None:
+                draft.next_messages = [*messages, step, *results]
+                draft.next = Step()
+        except Exception as e:
+            logger.info(f"Pas suivant non anticipé : {e!r}")
+        finally:
+            draft.decided.set()
+        if draft.next is None:
+            return
+        try:
+            await draft.next.fill(self.open_stream, draft.next_messages)
+        except Exception as e:
+            draft.next.error = e
+            draft.next.arrived.set()
 
     def _forget_context(self, draft: Draft) -> None:
         corr = draft.data["correlation_id"]
@@ -250,6 +323,7 @@ class DraftTurns:
         """Appelé aussi pour une tâche annulée avant d'avoir commencé."""
         self._forget_context(draft)
         draft.ready.set()
+        draft.decided.set()
         if draft.taken:
             return  # le slot appartient au tour
         if draft is self.current:

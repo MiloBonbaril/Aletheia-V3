@@ -229,6 +229,11 @@ cmd = [
   "--host", "127.0.0.1",
   "--port", "8080",
 ]
+# This model is recurrent: llama-server copies its state (57 MiB) two times for each prompt. By
+# default, glibc maps new pages for each copy and gives them back: 24 ms for each copy. These
+# settings keep the memory in the process: 7 ms. See docs/audits/tool-turn-latency-2026-12-26.md.
+  [service.env]
+  GLIBC_TUNABLES = "glibc.malloc.mmap_max=0:glibc.malloc.trim_threshold=4294967296:glibc.malloc.top_pad=268435456"
 
 # The two entries below run together: Luth on 8080 for lobe_frontal, LFM3-VL on 8081 for
 # io_yeux_lfm. The sampling comes from the general.sampling keys of each GGUF file.

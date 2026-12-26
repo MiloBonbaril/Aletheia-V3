@@ -459,9 +459,9 @@ def test_killing_a_draft_closes_the_http_connection(answers):
         await rig.start()
         await asyncio.wait_for(received.wait(), 5)
         if answers:
-            while not rig.drafts.current.chunks:
+            while not rig.drafts.current.first.chunks:
                 await asyncio.sleep(0.01)
-            assert rig.drafts.current.chunks[0].choices[0].delta.content == "a"
+            assert rig.drafts.current.first.chunks[0].choices[0].delta.content == "a"
         rig.final(prompt="autre")
         await asyncio.wait_for(hung_up.wait(), 5)
         await settle()

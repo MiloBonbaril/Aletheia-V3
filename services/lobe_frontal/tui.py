@@ -20,6 +20,10 @@ def next_effort(current: str, options: list[str]) -> str:
     return options[idx]
 
 
+# Le panneau de sortie se redessine au plus une fois par intervalle (append_output).
+OUTPUT_FLUSH_SECONDS = 0.05
+
+
 class ReasoningTrace:
     """Le reasoning_content d'une itération, tel que le panneau de sortie le montre : streamé
     derrière « 💭 », puis une ligne de clôture au premier contenu, au premier appel d'outil ou à
@@ -81,6 +85,7 @@ class LobeTUI(App):
         # status_bar n'existe pas encore ; on_mount() applique ce message en attente au
         # lieu d'écraser silencieusement avec "(aucune alerte)".
         self._pending_status: str | None = None
+        self._pending_output: list[str] = []
         # ponytail : câblé par main.py après construction (voir refresh_inference_connection) ;
         # reste None si jamais utilisé hors main.py (ex. tests/pilot qui instancient LobeTUI seul).
         self.on_reconnect = None
@@ -108,8 +113,19 @@ class LobeTUI(App):
             self.input_panel.load_text(json.dumps(messages, indent=2, default=str))
 
     def append_output(self, text: str) -> None:
-        if text and self.output_panel:
-            self.output_panel.write(text)
+        """Groupe les écritures : un `write` par token redessine le panneau à chaque token. Un
+        brouillon adopté rend ses 80 tokens d'un coup, et ces 80 rendus retardaient de 20 ms le
+        premier son (docs/audits/tool-turn-latency-2026-12-26.md)."""
+        if not text or not self.output_panel:
+            return
+        if not self._pending_output:
+            asyncio.get_running_loop().call_later(OUTPUT_FLUSH_SECONDS, self._flush_output)
+        self._pending_output.append(text)
+
+    def _flush_output(self) -> None:
+        text = "".join(self._pending_output)
+        self._pending_output.clear()
+        self.output_panel.write(text)
 
     def alert(self, message: str, severity: str = "warning") -> None:
         """Point de passage unique pour un warning/erreur : toast transitoire + barre de statut persistante."""
