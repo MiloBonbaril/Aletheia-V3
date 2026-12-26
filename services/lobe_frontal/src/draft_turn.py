@@ -9,7 +9,7 @@ la mémoire et n'affiche rien dans la TUI. Il tient seulement le slot d'inféren
 (INFERENCE_SEMAPHORE) et garde les chunks du flux en mémoire. À sa mort, le flux HTTP se ferme
 avant que le slot se libère, donc llama-server rend son seul slot.
 
-Le pas suivant : une réponse qui passe par un outil coûte une deuxième inférence, 300 à 400 ms de
+Le pas suivant : une réponse qui passe par un outil coûte une deuxième inférence, environ 270 ms de
 plus (docs/audits/tool-turn-latency-2026-12-26.md). Quand le premier pas finit par des outils au
 résultat prévisible sans effet (`foresee` : une lecture de la mémoire, l'accusé fixe de set_mood),
 le brouillon ouvre aussi ce deuxième pas. Le tour exécute les outils pour de vrai, puis ne reprend
