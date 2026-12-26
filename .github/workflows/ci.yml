@@ -21,12 +21,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        service: [benchmark, hippocampe, io_text, io_yeux, limbic, lobe_frontal, terminal]
+        service: [benchmark, hippocampe, io_text, io_voix, io_yeux, limbic, lobe_frontal, terminal]
         include:
           - service: io_discord
             apt: ffmpeg
-          - service: io_voix
-            apt: libportaudio2
     defaults:
       run:
         working-directory: services/${{ matrix.service }}
