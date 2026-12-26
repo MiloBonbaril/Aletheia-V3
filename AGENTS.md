@@ -41,7 +41,8 @@ The services are in `services/<name>`. Their names come from a brain metaphor.
   `hippocampe.context.ready` before the inference. It builds the XML system prompt with
   `src/prompt_builder.py`. It cuts the answer at punctuation marks and streams the fragments on
   `lobe.fragment_stream`. It controls the function calling (`save_to_memory`, `get_from_memory`,
-  `stay_silent`, `set_mood`). It answers `lobe.topic.generate` for the proactivity of `limbic`.
+  `stay_silent`, `set_mood`, and `play_sound` while `io_voix` announces its soundboard). It answers
+  `lobe.topic.generate` for the proactivity of `limbic`.
   It answers one message at a time, from a queue where **the last message wins**: the messages that
   arrive while it is busy wait; when it is free, it answers the last user message only and writes
   the others to the history with no answer. It stays busy until Aletheia stops speaking
@@ -123,6 +124,11 @@ The services are in `services/<name>`. Their names come from a brain metaphor.
   are shared. The output is 44.1 kHz. The voice comes from a reference recording (`A8_VOICE_WAV`,
   `A8_VOICE_TEXT`), because Audio8 has no voice presets. Without a reference the model
   invents a new voice for each fragment: give one.
+  It owns the **soundboard** (`soundboard.py`): `config/SOUNDBOARD.toml` declares the sounds, and
+  `sounds/` holds the files (not in git). It reads the file again when it changes, and it announces
+  the enabled sounds on `io.voice.soundboard.state` every 5 s. The lobe_frontal offers the
+  `play_sound` tool only while this announcement lives. A sound is a fragment with a `sound` field:
+  it keeps its place between two sentences. See `docs/adr/0012`.
 - **io_discord** (Python) — the Discord gateway (`bot.py`, cogs in `cogs/`). It bridges Discord and
   `io.user.msg.text` / `lobe.fragment_stream`. It also streams the voice audio in the two
   directions, publishes the voice presence, and holds an independent bets function. It publishes
@@ -140,7 +146,7 @@ The services are in `services/<name>`. Their names come from a brain metaphor.
   2000 log lines for each one in memory. `services.toml` is the manifest: it declares the command,
   the group, the start order, the named profiles and the text files that the `Config` tab edits.
   The console has four tabs: `Services`, `Chat`, `Kanban` and `Config`. The `Config` tab writes the
-  three prompt files of `lobe_frontal`. The `Kanban` tab has two boards: `Tickets` reads and writes
+  three prompt files of `lobe_frontal`, and it has one switch for each sound of `SOUNDBOARD.toml`. The `Kanban` tab has two boards: `Tickets` reads and writes
   the `tickets/` folder, and `Issues` reads the GitHub issues through `gh`. Some manifest entries
   come in pairs that must never run together, because they share a device or a port:
   `io_oreilles` / `io_oreilles_discord`, `io_voix` / `io_voix_muet`, `io_yeux` / `io_yeux_lfm`, and the six entries `llama-server`,

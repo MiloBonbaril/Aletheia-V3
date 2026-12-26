@@ -35,6 +35,9 @@ class PromptBuilder:
         self.mood: dict | None = None
         # Idem pour la vision: le dernier io.vision.state reçu de io_yeux.
         self.vision: dict | None = None
+        # Idem pour la soundboard: les sons de io.voice.soundboard.state ({name, description}).
+        # Vide quand io_voix est arrêté ou la soundboard coupée: play_sound n'existe alors pas.
+        self.sounds: list[dict] = []
         logger.info(f"✅ PromptBuilder initialisé (config: {config_dir})")
 
     def _read_file(self, filename: str) -> str:
@@ -73,7 +76,7 @@ class PromptBuilder:
 
     @property
     def tools_schema(self) -> list[dict]:
-        return [
+        tools = [
             {
                 "type": "function",
                 "function": {
@@ -132,14 +135,41 @@ class PromptBuilder:
                 }
             }
         ]
+        if self.sounds:
+            tools.append(self._sound_tool())
+        return tools
+
+    def _sound_tool(self) -> dict:
+        """Un seul outil pour toute la soundboard : un son coûte une ligne, pas un schéma."""
+        lines = "\n".join(f"- {s['name']} : {s['description']}" for s in self.sounds)
+        return {
+            "type": "function",
+            "function": {
+                "name": "play_sound",
+                "description": (
+                    "Joue un son de ta soundboard dans le vocal. « Chanter » un de ces sons, c'est le "
+                    "jouer. Quand on te le demande, ou rarement, pour une blague.\n" + lines
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {"name": {"type": "string", "enum": [s["name"] for s in self.sounds]}},
+                    "required": ["name"]
+                }
+            }
+        }
 
     def _build_tools_xml(self) -> str:
+        sound = (
+            "    <tool name=\"play_sound\">Joue un son de ta soundboard dans le vocal.</tool>\n"
+            if self.sounds else ""
+        )
         return (
             "  <tools>\n"
             "    <tool name=\"get_from_memory\">Interroge ta mémoire sémantique (RAG).</tool>\n"
             "    <tool name=\"save_to_memory\">Enregistre une info dans le RAG.</tool>\n"
             "    <tool name=\"stay_silent\">Silence radio total.</tool>\n"
             "    <tool name=\"set_mood\">Change ton humeur actuelle.</tool>\n"
+            f"{sound}"
             "  </tools>"
         )
 

@@ -201,7 +201,8 @@ select:focus-visible, .form input:focus-visible, textarea:focus-visible { outlin
 }
 .filter span { font-variant-numeric: tabular-nums; font-weight: 400; }
 .filter:hover { background: var(--hover); color: var(--fg); }
-.filter[aria-pressed="true"] { background: var(--fg); color: var(--bg); }
+.filter[aria-pressed="true"], .filter[aria-checked="true"] { background: var(--fg); color: var(--bg); }
+.filter:disabled { opacity: .45; }
 .filter.err:not([aria-pressed="true"]) { color: var(--err); background: var(--err-soft); }
 .unsaved { width: 7px; height: 7px; border-radius: 50%; background: var(--ble); box-shadow: 0 0 0 1px var(--warn); }
 
@@ -472,6 +473,7 @@ body.resizing { cursor: col-resize; user-select: none; }
 .editor:focus-within { border-color: var(--accent); }
 .editor-head, .editor-foot { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; padding: 10px 18px; font-size: 13px; color: var(--muted); }
 .editor-head { justify-content: space-between; border-bottom: 1px solid var(--line); }
+.editor-head.switches { justify-content: flex-start; gap: 4px; }
 .editor-head code { font-size: 12px; overflow-wrap: anywhere; }
 .editor textarea { flex: 1; min-height: 0; width: 100%; resize: none; border: 0; background: none; padding: 20px max(18px, calc(50% - 44ch)); font: 13.5px/1.75 var(--mono); tab-size: 2; }
 .editor textarea:focus-visible { outline: none; box-shadow: none; }

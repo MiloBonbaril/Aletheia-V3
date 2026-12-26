@@ -319,6 +319,10 @@ The stream of text fragments from the lobe_frontal. The fragments make real-time
 - The fragment with `sequence` 0 gives the time to first token.
 - The last fragment has `is_last` set to `true`. Its `text` can be empty, for example after a
   `stay_silent` tool call.
+- `sound` (optional) is the name of a sound of the soundboard. The LLM called `play_sound`. The
+  fragment then has an empty `text`, and it is never the last one. `io_voix` plays the sound at the
+  place of the fragment, **also for the `text` channel**: a sound is an action, not an answer. The
+  other subscribers can ignore the field.
 
 ---
 
@@ -577,6 +581,10 @@ fails gives this closing message too. A last fragment with no text gives only th
 with `chunk: 0` and `is_last: true`. A fragment with no text that is not the last one gives no
 message.
 
+A sound of the soundboard gives the same messages, with an empty `text` and chunks of one second. For
+an answer of the `text` channel, `is_last` is true on the chunks of the sound: the voice says nothing
+more for this answer, thus the player closes its stream.
+
 - **Payload (JSON):**
   ```json
   {
@@ -611,6 +619,9 @@ fails on the last fragment gives the same empty message.
 
 The consumer is `io_visage`. `io_discord` does not use this topic: it plays the chunks.
 
+A sound of the soundboard gives one message too, thus the mouth of the avatar follows the sound. Its
+WAV is at 16 kHz: a sound of 20 s then stays below the 1 MB limit of NATS.
+
 - **Payload (JSON):**
   ```json
   {
@@ -635,6 +646,25 @@ opens its queue, and `io_yeux` ends its pause. It contains no audio.
     "sequence": 1,
     "is_last": false,
     "correlation_id": "uuid-v4"
+  }
+  ```
+
+#### `io.voice.soundboard.state`
+
+The sounds that Aletheia can play now. `io_voix` publishes it every 5 s, as soon as its engine is
+ready, with or without `MUTE_LOCAL_PLAYBACK`. The payload holds the sounds that are enabled in
+`services/io_voix/config/SOUNDBOARD.toml` and that have a file.
+
+The `lobe_frontal` offers the `play_sound` tool to the LLM while the last announcement has at least
+one sound. It removes the tool when the list is empty (the soundboard is off), or after 15 s with no
+announcement (`io_voix` is stopped). See `docs/adr/0012-la-soundboard-appartient-a-io-voix.md`.
+
+- **Payload (JSON):**
+  ```json
+  {
+    "sounds": [
+      {"name": "skype", "description": "sonnerie Skype, quand on te demande de chanter Skype"}
+    ]
   }
   ```
 
@@ -684,11 +714,11 @@ restart of the cortex clears them.
 | Service | Subscribes to | Publishes on |
 |---|---|---|
 | cortex | `io.user.msg.text`, `io.user.speak`, `io.user.speak.draft`, `io.user.speak.raw`, `limbic.proactive.trigger`, `lobe.fragment_stream` | `cortex.prompt`, `cortex.prompt.draft`, `hippocampe.context.build`, `cortex.interaction.started` |
-| lobe_frontal | `cortex.prompt`, `cortex.prompt.draft`, `hippocampe.context.ready`, `limbic.mood.update`, `io.vision.state`, `io.voice.speak.start`, `io.voice.speak.end`, `io.user.voice.activity`, `lobe.topic.generate` (reply) | `lobe.fragment_stream`, `hippocampe.history.add` (also request), `hippocampe.context.build` (a message that waited), `limbic.mood.set`, `hippocampe.rag.query` (request), `hippocampe.rag.add` (request) |
+| lobe_frontal | `cortex.prompt`, `cortex.prompt.draft`, `hippocampe.context.ready`, `limbic.mood.update`, `io.vision.state`, `io.voice.speak.start`, `io.voice.speak.end`, `io.voice.soundboard.state`, `io.user.voice.activity`, `lobe.topic.generate` (reply) | `lobe.fragment_stream`, `hippocampe.history.add` (also request), `hippocampe.context.build` (a message that waited), `limbic.mood.set`, `hippocampe.rag.query` (request), `hippocampe.rag.add` (request) |
 | hippocampe | `hippocampe.context.build`, `hippocampe.history.add` (optional reply), `hippocampe.rag.query`, `hippocampe.rag.add` | `hippocampe.context.ready` |
 | limbic | `limbic.mood.set`, `cortex.interaction.started`, `io.presence.discord_voice` | `limbic.mood.update`, `limbic.proactive.trigger`, `lobe.topic.generate` (request) |
 | io_oreilles | `io.discord.voice.frame` (`--discord` only) | `io.user.speak`, `io.user.speak.draft`, `io.user.speak.raw`, `io.user.voice.activity` |
-| io_voix | `lobe.fragment_stream` | `io.voice.speak.audio`; `io.voice.speak.chunk` (`MUTE_LOCAL_PLAYBACK` only); `io.voice.speak.start`, `io.voice.speak.end` (local playback only) |
+| io_voix | `lobe.fragment_stream` | `io.voice.speak.audio`, `io.voice.soundboard.state`; `io.voice.speak.chunk` (`MUTE_LOCAL_PLAYBACK` only); `io.voice.speak.start`, `io.voice.speak.end` (local playback only) |
 | terminal | `lobe.fragment_stream` | `io.user.msg.text` |
 | io_discord | `lobe.fragment_stream`, `io.voice.speak.chunk` | `io.user.msg.text`, `io.presence.discord_voice`, `io.discord.voice.frame`, `io.voice.speak.start`, `io.voice.speak.end` |
 | io_text | — | `io.user.msg.text` |

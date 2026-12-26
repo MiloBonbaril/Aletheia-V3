@@ -11,9 +11,12 @@ import sounddevice as sd
 
 from audio import AudioChunk, EMPTY, chunk_messages, encode_wav_b64, queue_fragment
 from engine import build_engine, stream_fragment, warmup
+from soundboard import LIPSYNC_RATE, Soundboard
 
 # ================= Configuration =================
 MUTE_LOCAL_PLAYBACK = os.getenv("MUTE_LOCAL_PLAYBACK", "false").lower() in ("1", "true")
+# Le lobe_frontal retire l'outil play_sound après 15 s sans annonce (SOUNDBOARD_TTL_SECONDS).
+SOUNDBOARD_ANNOUNCE_SECONDS = 5.0
 
 # Un seul thread d'inférence. Ce n'est pas un réglage de performance : le moteur garde
 # des caches KV persistants et des graphes CUDA capturés, tous deux liés à un seul flux
@@ -116,10 +119,10 @@ async def main():
 
     async def publish_wavs():
         while True:
-            samples, sequence, text, is_last, correlation_id = await wav_queue.get()
+            samples, rate, sequence, text, is_last, correlation_id = await wav_queue.get()
             try:
                 audio_b64 = await loop.run_in_executor(
-                    None, encode_wav_b64, samples, engine.sample_rate
+                    None, encode_wav_b64, samples, rate
                 )
                 await nc.publish("io.voice.speak.audio", json.dumps({
                     "sequence": sequence, "audio": audio_b64, "format": "wav", "is_last": is_last,
@@ -140,8 +143,22 @@ async def main():
             except Exception as e:
                 print(f"⚠️ Échec de publication d'une tranche : {e}")
 
+    # L'annonce part seulement ici, moteur chaud : avant, un son demandé attendrait la compilation.
+    soundboard = Soundboard()
+
+    async def announce_soundboard():
+        while True:
+            try:
+                await nc.publish("io.voice.soundboard.state", json.dumps(soundboard.state()).encode())
+            except Exception as e:
+                print(f"⚠️ Échec d'annonce de la soundboard : {e}")
+            await asyncio.sleep(SOUNDBOARD_ANNOUNCE_SECONDS)
+
     # Références gardées : asyncio peut détruire une tâche que rien ne référence.
-    publishers = [asyncio.create_task(publish_chunks()), asyncio.create_task(publish_wavs())]
+    publishers = [
+        asyncio.create_task(publish_chunks()), asyncio.create_task(publish_wavs()),
+        asyncio.create_task(announce_soundboard()),
+    ]
 
     def fragment_sink():
         """Le `put` d'un fragment : la carte son, et NATS quand io_voix est muet."""
@@ -159,6 +176,20 @@ async def main():
 
         return put
 
+    async def play_sound(name: str, sequence: int, is_last: bool, correlation_id: str):
+        """Un son de la soundboard prend la place d'un fragment : même file, même lecteur, donc il
+        sort après la phrase qui le précède et avant la suivante. Le GPU n'y sert pas."""
+        clip = await loop.run_in_executor(None, soundboard.clip, name, engine.sample_rate)
+        if clip is None:
+            print(f"⚠️ Son inconnu ou désactivé : {name}")
+            return
+        # Une seconde par tranche : un message NATS ne dépasse pas 1 Mo.
+        step = engine.sample_rate
+        pieces = (clip[i:i + step] for i in range(0, clip.size, step))
+        queue_fragment(pieces, sequence, "", is_last, fragment_sink(), correlation_id)
+        mouth = await loop.run_in_executor(None, soundboard.clip, name, LIPSYNC_RATE)
+        wav_queue.put_nowait((mouth, LIPSYNC_RATE, sequence, "", is_last, correlation_id))
+
     async def fragment_handler(msg):
         try:
             data = json.loads(msg.data.decode())
@@ -166,13 +197,19 @@ async def main():
             sequence = data.get("sequence", 0)
             is_last = data.get("is_last", False)
             correlation_id = data.get("correlation_id", "")
+            on_text_channel = data.get("channel") == "text"
+            if data.get("sound"):
+                # Un son demandé par écrit sort quand même dans le vocal. La voix ne dira rien
+                # d'autre de cette réponse : ce son la termine, pour le lecteur.
+                await play_sound(data["sound"], sequence, on_text_channel, correlation_id)
+                return
             # Une réponse au canal texte ne passe pas par la voix (NATS_TOPICS.md,
             # lobe.fragment_stream). Sans canal (lobe_frontal pas à jour) : la voix la dit.
-            if data.get("channel") == "text":
+            if on_text_channel:
                 return
 
             def publish_audio(samples):
-                wav_queue.put_nowait((samples, sequence, text, is_last, correlation_id))
+                wav_queue.put_nowait((samples, engine.sample_rate, sequence, text, is_last, correlation_id))
 
             if not text.strip():
                 if is_last:

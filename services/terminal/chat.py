@@ -122,6 +122,10 @@ class Chat:
             # of the voice channel that no text module writes. It marks them.
             self._pending["channel"] = data.get("channel")
         self._pending["text"] += data.get("text") or ""
+        if data.get("sound"):
+            # A sound of the soundboard has no text. Without this mark, a sound alone looks
+            # like a silence.
+            self._pending["text"] += f" 🎺 {data['sound']} "
         if data.get("is_last"):
             # `stay_silent` gives a last fragment with no text: the turn is a
             # silence, and the console says so.

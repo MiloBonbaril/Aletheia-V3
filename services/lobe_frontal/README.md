@@ -30,7 +30,8 @@ LLM and it structures the thought of the entity.
 - **Prompt construction:** it builds an XML system prompt. See [`PROMPTING.md`](../../PROMPTING.md).
 - **Fragment streaming:** it cuts the answer at strong punctuation marks and publishes each fragment
   on `lobe.fragment_stream`. This decreases the time to first audio.
-- **Tool control:** it manages the function calling for the memory, the mood and the silence. It
+- **Tool control:** it manages the function calling for the memory, the mood, the silence and the
+  soundboard. The `play_sound` tool exists only while `io_voix` announces its sounds. It
   executes the tool calls of one iteration in parallel, for a maximum of 10 iterations.
 - **Silent thought:** it answers `lobe.topic.generate` with a conversation subject for `limbic`. It
   never publishes this text as a fragment.
@@ -232,7 +233,7 @@ bus, a fake LLM and a fake TUI. They need no server.
 
 - **Subscribes to:** `cortex.prompt` and `cortex.prompt.draft` (queue `lobe_workers`),
   `hippocampe.context.ready`, `limbic.mood.update`, `io.vision.state`, `io.voice.speak.start`,
-  `io.voice.speak.end`, `io.user.voice.activity`,
+  `io.voice.speak.end`, `io.voice.soundboard.state`, `io.user.voice.activity`,
   `lobe.topic.generate` (queue `lobe_workers`, request-reply)
 - **Publishes on:** `lobe.fragment_stream` (with the `correlation_id`), `hippocampe.history.add`,
   `hippocampe.context.build` (for a message that waited, and for the cache warm-up),

@@ -189,6 +189,11 @@ writes the file.
 prompt, with no restart.** The three blocks carry `hot_reload = true`, thus the console says
 "appliqué au prochain prompt" and offers no restart button.
 
+`SOUNDBOARD.toml` declares the sounds of the `play_sound` tool. `io_voix` reads it again in 5 s
+maximum. Above the text, the tab shows one switch for the whole soundboard and one for each sound
+(`web/soundboard.js`). A click changes the `enabled` key and writes the file. If the text has a
+change that is not saved, the click changes the text only, and you save the two together.
+
 A `[[config_file]]` block without `hot_reload` gets the other message and a `Restart <service>`
 button, because the daemon is also the supervisor. `false` is the default: a restart is the answer
 that is always correct.
@@ -257,6 +262,7 @@ source file is newer than the binary.
 ```bash
 cd services/terminal
 ../../venv/bin/python -m pytest tests/
+node --test tests/soundboard.test.mjs   # the switches of the soundboard
 ```
 
 ## 🔮 Not in V0.1

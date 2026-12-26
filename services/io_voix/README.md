@@ -143,6 +143,36 @@ the recording: a wrong transcript makes the voice less stable.
 A lower `A8_TEMPERATURE` does **not** help. At 0.4 the standard deviation is 3.1 %, the same as at
 0.7 inside the noise. The reference is the control, not the temperature.
 
+### Soundboard
+
+Aletheia can play short sounds with the `play_sound` tool. `config/SOUNDBOARD.toml` declares them, and
+`sounds/` holds the audio files. The service reads the file again in 5 s maximum, with no restart. The
+`Config` tab of `services/terminal` edits it, with one switch for each sound.
+
+```toml
+enabled = true               # false: no tool, no token
+
+[[sound]]
+name = "skype"               # the name that the LLM writes
+file = "skype.mp3"           # in sounds/: mp3, wav, ogg or flac
+description = "sonnerie Skype, quand on te demande de chanter Skype"
+enabled = true               # optional, true by default
+volume = 1.0                 # optional, 1.0 by default
+```
+
+- **To add a sound:** put the file in `sounds/`, then add a `[[sound]]` block.
+- **To remove a sound:** delete its block, or set `enabled = false`.
+- The description goes into the prompt at each turn. Keep it short: one sound costs approximately 27
+  tokens.
+- The service changes each sound to mono, sets it to the level of the voice (-18 dBFS), and cuts it
+  at 20 s.
+- A file with an error does not stop the service: the previous list stays active, and the log gives
+  the cause. The service does not announce a sound that has no file.
+- `sounds/` is in `.gitignore`: the sounds have copyright owners, and this repository is public.
+
+The lobe_frontal offers the tool only while the service announces its sounds. See
+`docs/adr/0012-la-soundboard-appartient-a-io-voix.md`.
+
 ### GPU (CUDA)
 
 The GPU is necessary. The model is autoregressive, thus the real-time factor on the CPU goes far
@@ -251,7 +281,7 @@ It also reports the difference between the cached prefill and the full prefill.
 ## 🔌 NATS interface
 
 - **Subscribes to:** `lobe.fragment_stream`
-- **Publishes on:** `io.voice.speak.audio`; `io.voice.speak.chunk` with `MUTE_LOCAL_PLAYBACK` only;
+- **Publishes on:** `io.voice.speak.audio`; `io.voice.soundboard.state`; `io.voice.speak.chunk` with `MUTE_LOCAL_PLAYBACK` only;
   `io.voice.speak.start` and `io.voice.speak.end` without `MUTE_LOCAL_PLAYBACK` only. Each message
   carries the `correlation_id` of the fragment.
 

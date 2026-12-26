@@ -1,6 +1,7 @@
 // The Config tab: the text files that services.toml declares.
 import { html, useState, useEffect, useCallback } from "/web/vendor/htm-preact.module.js";
 import { Icon, ConfirmButton, Empty, markUnsaved, act, toast, plural } from "/web/ui.js";
+import { switches, flip } from "/web/soundboard.js";
 
 // One entry for each open file: { text, mtime, draft, note }. It lives outside
 // the component, thus a change of file or of tab never loses a draft.
@@ -54,8 +55,7 @@ export function ConfigTab() {
 
   // The same file also lives in an editor and in git. `mtime` is the version the
   // browser read; the daemon refuses to write over a version it never saw.
-  const save = async (mtime) => {
-    const text = doc.draft;
+  const save = async (mtime, text = doc.draft) => {
     let response;
     try {
       response = await fetch(`/api/config/${encodeURIComponent(name)}`, {
@@ -83,6 +83,14 @@ export function ConfigTab() {
         },
       });
     }
+  };
+
+  // One click is enough when the file has no other change. With a draft in
+  // progress, the switch goes in the draft: a click never saves half an edit.
+  const turn = (item) => {
+    const text = flip(doc.draft, item);
+    patch(name, { draft: text, note: null });
+    if (!dirty) save(doc.mtime, text);
   };
 
   if (failure) return html`<div class="body"><main class="main"><${Empty} title=${failure} /></main></div>`;
@@ -116,6 +124,14 @@ export function ConfigTab() {
               <p>${file && file.note}</p>
               <code>${file && file.path}</code>
             </div>
+            ${name === "SOUNDBOARD.toml" && html`
+              <div class="editor-head switches" role="group" aria-label="Sons actifs">
+                ${switches(doc.draft).map((item, i, all) => html`
+                  <button key=${i} type="button" role="switch" class="filter" aria-checked=${item.on ? "true" : "false"}
+                          disabled=${i > 0 && !all[0].on} onClick=${() => turn(item)}
+                          title=${`${item.on ? "Couper" : "Activer"} ${item.name ?? "toute la soundboard"}`}>
+                    ${item.name ?? "Soundboard"}</button>`)}
+              </div>`}
             <textarea key=${name} spellcheck=${false} aria-label=${`Contenu de ${name}`} value=${doc.draft}
                       onKeyDown=${(e) => {
                         if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {

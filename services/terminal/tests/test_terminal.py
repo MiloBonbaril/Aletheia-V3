@@ -231,6 +231,15 @@ def test_stay_silent_donne_un_tour_vide_mais_termine():
     assert chat.messages[0]["text"] == "" and chat.messages[0]["done"] is True
 
 
+def test_un_son_seul_ne_passe_pas_pour_un_silence():
+    chat = Chat(lambda _: None)
+    _feed(chat, [
+        {"sequence": 0, "text": "", "is_last": False, "sound": "skype"},
+        {"sequence": 1, "text": "", "is_last": True},
+    ])
+    assert "skype" in chat.messages[0]["text"]
+
+
 def test_un_fragment_illisible_ne_casse_pas_le_fil():
     chat = Chat(lambda _: None)
 

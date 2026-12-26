@@ -2,6 +2,7 @@ nats-py
 sounddevice
 soundfile
 numpy
+scipy
 pytest
 
 # Moteur TTS Audio8 (DualAR, 44,1 kHz, Apache-2.0).

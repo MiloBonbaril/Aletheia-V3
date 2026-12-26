@@ -19,6 +19,12 @@ punctuation marks and publishes each part on `lobe.fragment_stream`. The TTS syn
 fragment at a time. Thus Aletheia starts to speak before the LLM completes the answer.
 _Avoid_: chunk, sentence, segment
 
+**Soundboard**:
+The set of short sounds that Aletheia can play with the `play_sound` tool. The `io_voix` service is
+its only owner: it reads the list, it announces the enabled sounds, and it plays them. A sound takes
+the place of one fragment in the answer.
+_Avoid_: jingles, sound effects, samples
+
 **Segment**:
 One period of continuous speech of one speaker, between two silences. The VAD in `io_oreilles`
 delimits it, and the STT transcribes it.

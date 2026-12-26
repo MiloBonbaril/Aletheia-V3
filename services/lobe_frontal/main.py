@@ -63,6 +63,9 @@ LLM_CACHE_WARMUP = os.getenv("LLM_CACHE_WARMUP", "true").lower() in ("1", "true"
 WARMUP_AFTER_SPEECH_SECONDS = 0.5
 # Inférence anticipée sur cortex.prompt.draft (src/draft_turn.py).
 LLM_DRAFT_TURNS = os.getenv("LLM_DRAFT_TURNS", "true").lower() in ("1", "true", "yes")
+# io_voix annonce sa soundboard toutes les 5 s. Après trois annonces manquées, il est arrêté ou
+# mort : l'outil play_sound sort du prompt.
+SOUNDBOARD_TTL_SECONDS = 15.0
 
 prompt_builder = PromptBuilder()
 tui_app = LobeTUI()
@@ -100,18 +103,20 @@ async def refresh_inference_connection():
 
 tui_app.on_reconnect = refresh_inference_connection
 
-async def publish_fragment(sequence: int, text: str, is_last: bool, turn_start: float | None = None, correlation_id: str = ""):
+async def publish_fragment(sequence: int, text: str, is_last: bool, turn_start: float | None = None, correlation_id: str = "", sound: str | None = None):
     """Point de passage unique pour lobe.fragment_stream, pour que le panneau de sortie reflète exactement ce qui est publié.
     turn_start (optionnel) permet d'afficher le délai jusqu'au premier fragment du tour.
     correlation_id rattache le fragment à sa requête : io_voix le recopie sur io.voice.speak.*,
-    et le benchmark s'en sert pour ne pas mélanger deux requêtes qui se chevauchent."""
+    et le benchmark s'en sert pour ne pas mélanger deux requêtes qui se chevauchent.
+    sound (optionnel) : le fragment est un son de la soundboard, sans texte, qu'io_voix joue à sa place."""
     await nc.publish("lobe.fragment_stream", json.dumps({
         "sequence": sequence, "text": text, "is_last": is_last, "correlation_id": correlation_id,
         "channel": DESTINATIONS.get(correlation_id, channels.BROADCAST),
+        **({"sound": sound} if sound else {}),
     }).encode())
     if sequence == 0 and turn_start is not None:
         tui_app.append_output(f"⏱ premier fragment à {time.monotonic() - turn_start:.3f}s\n")
-    tui_app.append_output(text)
+    tui_app.append_output(f"🎺 {sound}\n" if sound else text)
 
 async def save_to_memory(text: str):
     try:
@@ -145,9 +150,12 @@ available_functions = {
     "set_mood": set_mood
 }
 
-async def execute_tool_calls(tool_calls: list, sequence, turn_start: float | None = None, correlation_id: str = "") -> list[dict] | None:
+async def execute_tool_calls(tool_calls: list, sequence, turn_start: float | None = None, correlation_id: str = "") -> tuple[list[dict] | None, int]:
     """Exécute tous les appels d'outils en PARALLÈLE pour maximiser le débit.
-    Affiche aussi nom/arguments/résultat de chaque outil dans le panneau de sortie du TUI."""
+    Affiche aussi nom/arguments/résultat de chaque outil dans le panneau de sortie du TUI.
+
+    Rend (résultats, sequence du prochain fragment) : un son de la soundboard prend une place dans
+    le flux de fragments. Les résultats valent None après stay_silent, qui clôt la réponse."""
 
     async def run_single_tool(tc):
         # Unification du format (dict vs objet natif)
@@ -168,6 +176,15 @@ async def execute_tool_calls(tool_calls: list, sequence, turn_start: float | Non
         except Exception:
             f_args = {}
 
+        if f_name == "play_sound":
+            wanted = f_args.get("name") if isinstance(f_args, dict) else None
+            known = [s["name"] for s in prompt_builder.sounds]
+            if wanted in known:
+                return "SOUND", tc_id, f_name, args_str, wanted
+            # Aussi quand io_voix s'est arrêté pendant l'inférence : la liste est alors vide.
+            return "ERROR", tc_id, f_name, args_str, (
+                f"Son inconnu. Sons disponibles : {', '.join(known) or 'aucun, ta voix est coupée'}.")
+
         if f_name not in available_functions:
             return "ERROR", tc_id, f_name, args_str, f"Unknown tool: {f_name}"
 
@@ -180,14 +197,24 @@ async def execute_tool_calls(tool_calls: list, sequence, turn_start: float | Non
     completed_tasks = await asyncio.gather(*tasks)
 
     results = []
+    silent = False
     for status, tc_id, name, args_str, content in completed_tasks:
+        if status == "SOUND":
+            # Publié ici, dans l'ordre des appels, et avant un stay_silent du même pas : le son
+            # seul, sans un mot, est une réponse valable.
+            await publish_fragment(sequence, "", False, turn_start, correlation_id, sound=content)
+            sequence += 1
+            content = f"Son « {content} » joué dans le vocal."
+            # Sans cette trace, « chante Skype » resterait sans réponse dans l'historique, et le
+            # tour suivant rejouerait le son.
+            await nc.publish("hippocampe.history.add", json.dumps({"role": "tool", "content": content}).encode())
+
         display_result = content if status != "SILENT" else "(silence)"
         tui_app.append_output(f"\n🔧 outil {name}({args_str}) → {display_result}\n")
 
         if status == "SILENT":
-            logger.info("🤫 Silence radio activé.")
-            await publish_fragment(sequence, "", True, turn_start, correlation_id)
-            return None
+            silent = True
+            continue
 
         results.append({
             "tool_call_id": tc_id,
@@ -195,7 +222,11 @@ async def execute_tool_calls(tool_calls: list, sequence, turn_start: float | Non
             "name": name,
             "content": content,
         })
-    return results
+    if silent:
+        logger.info("🤫 Silence radio activé.")
+        await publish_fragment(sequence, "", True, turn_start, correlation_id)
+        return None, sequence + 1
+    return results, sequence
 
 
 async def main():
@@ -237,6 +268,30 @@ async def main():
             warmer.prompt_changed()
         except Exception as e:
             logger.error(f"Erreur parsing mood.update: {e}")
+
+    soundboard_timer: asyncio.TimerHandle | None = None
+
+    def set_sounds(sounds: list[dict]):
+        if sounds == prompt_builder.sounds:
+            return
+        prompt_builder.sounds = sounds
+        logger.info(f"🎺 Soundboard : {', '.join(s['name'] for s in sounds) or 'aucun son, play_sound retiré'}")
+        warmer.prompt_changed()
+
+    async def soundboard_state_handler(msg):
+        """L'annonce d'io_voix. Elle fait exister l'outil play_sound, et son absence le retire :
+        sans io_voix, personne ne joue le son."""
+        nonlocal soundboard_timer
+        try:
+            sounds = [{"name": str(s["name"]), "description": str(s.get("description", ""))}
+                      for s in json.loads(msg.data.decode())["sounds"]]
+        except Exception as e:
+            logger.error(f"Erreur parsing soundboard.state: {e}")
+            return
+        if soundboard_timer is not None:
+            soundboard_timer.cancel()
+        soundboard_timer = asyncio.get_running_loop().call_later(SOUNDBOARD_TTL_SECONDS, set_sounds, [])
+        set_sounds(sounds)
 
     async def vision_state_handler(msg):
         """Met en cache le dernier état de l'écran publié par io_yeux pour le prochain prompt.
@@ -635,7 +690,15 @@ async def main():
                             "tool_calls": tool_calls
                         })
 
-                        results = await execute_tool_calls(tool_calls, sequence, turn_start, correlation_id)
+                        # Un début de phrase sans ponctuation (« Attends, je te la chante ») passe
+                        # avant le son qu'il annonce.
+                        lead_in = text_buffer.strip()
+                        if lead_in and any(tc["function"]["name"] == "play_sound" for tc in tool_calls):
+                            await publish_fragment(sequence, lead_in, False, turn_start, correlation_id)
+                            sequence += 1
+
+                        results, sequence = await execute_tool_calls(
+                            tool_calls, sequence, turn_start, correlation_id)
                         if results is None:  # stay silent
                             # Contenu vide : l'hippocampe n'écrit rien, mais l'accusé garantit que
                             # le message utilisateur est écrit quand la préchauffe relit l'historique.
@@ -675,9 +738,11 @@ async def main():
     await nc.subscribe("io.voice.speak.start", cb=speech_handler(started=True))
     await nc.subscribe("io.voice.speak.end", cb=speech_handler(started=False))
     await nc.subscribe("io.user.voice.activity", cb=voice_activity_handler)
-    # Ces deux-là touchent à `warmer` : abonnés seulement maintenant qu'il existe.
+    # Ces trois-là touchent à `warmer` : abonnés seulement maintenant qu'il existe.
     await nc.subscribe("limbic.mood.update", cb=mood_update_handler)
     logger.info("👂 Lobe Frontal abonné à limbic.mood.update")
+    await nc.subscribe("io.voice.soundboard.state", cb=soundboard_state_handler)
+    logger.info("👂 Lobe Frontal abonné à io.voice.soundboard.state")
     await nc.subscribe("lobe.topic.generate", queue="lobe_workers", cb=topic_generate_handler)
     logger.info("👂 Lobe Frontal abonné à lobe.topic.generate")
     worker_task = asyncio.create_task(inference_worker())  # gardé en vie : asyncio ne garde qu'une référence faible

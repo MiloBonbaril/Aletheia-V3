@@ -48,3 +48,6 @@ services/lobe_frontal/synth/out/
 
 # Mode debug de io_yeux : captures et réponses brutes, non masquées
 services/io_yeux/debug/
+
+# Sons de la soundboard : des mèmes sous droits, dépôt public
+services/io_voix/sounds/

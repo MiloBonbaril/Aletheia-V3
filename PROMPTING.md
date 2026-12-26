@@ -126,7 +126,7 @@ Texte visible : "Pose Mode", "Armature"
 
 ## 🛠️ Tools (function calling)
 
-The LLM uses function calling to control its memory, its mood and its silence.
+The LLM uses function calling to control its memory, its mood, its silence and its soundboard.
 
 | Tool | Function | When to use it |
 |---|---|---|
@@ -134,6 +134,7 @@ The LLM uses function calling to control its memory, its mood and its silence.
 | `save_to_memory` | RAG storage | When Aletheia learns new and important information. |
 | `stay_silent` | Flow control | To ignore a user, or to obey a request for silence. It generates no text. |
 | `set_mood` | Mood | When a strong emotion occurs (joy, sadness, anger, a wish to tease). It takes `emotion` (one of the 16 emotions of the avatar), `intensity` (0 to 1) and an optional free `description`. The face of the avatar shows it. |
+| `play_sound` | Soundboard | On request ("chante Skype"), or rarely for a joke. It takes `name`, one of the enabled sounds. |
 
 Notes:
 
@@ -144,6 +145,11 @@ Notes:
   service is the only owner of the mood. It applies the change and publishes the canonical state on
   `limbic.mood.update`. The lobe_frontal keeps the last received value in memory and injects it in
   `<mood>` at the next turn. It never changes the mood locally.
+- `play_sound` is in the prompt only while `io_voix` announces at least one sound on
+  `io.voice.soundboard.state`. Without it, the `<tools>` section and the tool schemas are the same as
+  before the soundboard: zero token. The description of the tool has one line for each sound, from
+  `services/io_voix/config/SOUNDBOARD.toml`. The lobe_frontal writes the sound to the history (role
+  `tool`), thus the next turn knows that the request is done.
 - The lobe_frontal runs a maximum of 10 tool iterations for one turn
   (`MAX_TOOL_ITERATIONS`). It executes the tool calls of one iteration in parallel.
 - The lobe_frontal writes the result of `get_from_memory` to the history

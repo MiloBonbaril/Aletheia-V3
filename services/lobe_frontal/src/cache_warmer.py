@@ -55,13 +55,15 @@ class CacheWarmer:
         self.is_idle = is_idle
         self.enabled = enabled
         self._task: asyncio.Task | None = None
-        self._seen = None            # (prompt système, effort) de la dernière préchauffe lancée
+        self._seen = None            # _signature() de la dernière préchauffe lancée
         self._warm_key: str | None = None  # entrée exacte que le serveur a déjà en cache
         self.holds_slot = False      # la préchauffe tient le slot (src/draft_turn.py)
         self._not_before = 0.0       # time.monotonic() avant lequel aucune requête ne part
 
-    def _signature(self) -> tuple[str, str]:
-        return self.prompt_builder.build_system_prompt(), self.settings()[3]
+    def _signature(self) -> tuple:
+        """Ce qui change le début du prompt rendu. Les outils en font partie : la soundboard va et
+        vient avec io_voix."""
+        return self.prompt_builder.build_system_prompt(), self.prompt_builder.tools_schema, self.settings()[3]
 
     def cancel(self) -> None:
         """Annule la préchauffe en cours. Sans effet s'il n'y en a pas."""
@@ -111,8 +113,8 @@ class CacheWarmer:
             return self.interface.chat_body(messages, model, self.prompt_builder.tools_schema,
                                             temperature, top_p, effort)
 
-        key = json.dumps([model, effort, self.prompt_builder.build_system_prompt(summary), history],
-                         default=str)
+        key = json.dumps([model, effort, self.prompt_builder.build_system_prompt(summary),
+                          self.prompt_builder.tools_schema, history], default=str)
         if key == self._warm_key:
             return
         if not self.is_idle() or self.semaphore.locked():
