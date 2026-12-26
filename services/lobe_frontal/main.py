@@ -28,6 +28,7 @@ from src.cache_warmer import CORRELATION_PREFIX, CacheWarmer
 from src.draft_turn import Draft, DraftTurns, build_turn_messages
 from src.prompt_builder import PromptBuilder
 from src.fragments import take_fragment
+from src.tool_step import assistant_message, merge_tool_chunks, tool_message
 from src.turn_queue import apply_voice_activity, is_for_turn, last_word_arrived, take_latest, voice_active
 from tui import LobeTUI, ReasoningTrace
 
@@ -134,12 +135,15 @@ async def get_from_memory(prompt: str):
         logger.error(f"Erreur get_from_memory: {e}")
         return ""
 
+MOOD_UPDATED = "Mood updated."
+
+
 async def set_mood(emotion: str, intensity: float, description: str | None = None):
     # Fire-and-forget : limbic est seul responsable d'appliquer/rediffuser l'état (cf. docs/adr).
     try:
         payload = {"emotion": emotion, "intensity": intensity, "description": description}
         await nc.publish("limbic.mood.set", json.dumps(payload).encode())
-        return "Mood updated."
+        return MOOD_UPDATED
     except Exception as e:
         logger.error(f"Erreur set_mood: {e}")
         return ""
@@ -150,9 +154,21 @@ available_functions = {
     "set_mood": set_mood
 }
 
-async def execute_tool_calls(tool_calls: list, sequence, turn_start: float | None = None, correlation_id: str = "") -> tuple[list[dict] | None, int]:
+async def foresee_tool(name: str, args: dict) -> str | None:
+    """Le résultat d'un outil, obtenu sans aucun effet de bord, pour le pas suivant d'un brouillon
+    (src/draft_turn.py). None pour les autres outils : leur résultat attend le vrai tour."""
+    if name == "get_from_memory":
+        return await get_from_memory(**args)  # une lecture
+    if name == "set_mood":
+        return MOOD_UPDATED  # l'humeur elle-même ne change qu'au vrai tour
+    return None
+
+async def execute_tool_calls(tool_calls: list, sequence, turn_start: float | None = None, correlation_id: str = "",
+                             foreseen: dict[str, str] | None = None) -> tuple[list[dict] | None, int]:
     """Exécute tous les appels d'outils en PARALLÈLE pour maximiser le débit.
     Affiche aussi nom/arguments/résultat de chaque outil dans le panneau de sortie du TUI.
+    `foreseen` : les résultats qu'un brouillon a déjà lus, par identifiant d'appel. Seule la
+    lecture de la mémoire s'en sert : les autres outils ont un effet, et s'exécutent.
 
     Rend (résultats, sequence du prochain fragment) : un son de la soundboard prend une place dans
     le flux de fragments. Les résultats valent None après stay_silent, qui clôt la réponse."""
@@ -189,6 +205,8 @@ async def execute_tool_calls(tool_calls: list, sequence, turn_start: float | Non
             return "ERROR", tc_id, f_name, args_str, f"Unknown tool: {f_name}"
 
         logger.info(f"🚀 Lancement de l'outil en arrière-plan: {f_name}")
+        if f_name == "get_from_memory" and tc_id in (foreseen or {}):
+            return "OK", tc_id, f_name, args_str, foreseen[tc_id]
         res = await available_functions[f_name](**f_args)
         return "OK", tc_id, f_name, args_str, res
 
@@ -216,12 +234,7 @@ async def execute_tool_calls(tool_calls: list, sequence, turn_start: float | Non
             silent = True
             continue
 
-        results.append({
-            "tool_call_id": tc_id,
-            "role": "tool",
-            "name": name,
-            "content": content,
-        })
+        results.append(tool_message(tc_id, name, content))
     if silent:
         logger.info("🤫 Silence radio activé.")
         await publish_fragment(sequence, "", True, turn_start, correlation_id)
@@ -433,7 +446,7 @@ async def main():
     drafts = DraftTurns(
         INFERENCE_SEMAPHORE, warmer, pending_contexts,
         build=lambda data, context: build_turn_messages(prompt_builder, data, context),
-        open_stream=open_stream, enabled=LLM_DRAFT_TURNS,
+        open_stream=open_stream, enabled=LLM_DRAFT_TURNS, foresee=foresee_tool,
     )
 
     async def reconnect():
@@ -607,9 +620,14 @@ async def main():
                     # Le chrono part avant la requête : la clôture du raisonnement dit quand
                     # le premier mot devient possible, préfill compris.
                     trace = ReasoningTrace(time.monotonic())
+                    stream = None
                     if draft is not None and turn_count == 1:
                         stream = draft.stream()
-                    else:
+                    elif draft is not None and turn_count == 2:
+                        stream = await draft.next_stream(messages)
+                        if stream is not None:
+                            logger.info("📝 pas suivant repris du brouillon")
+                    if stream is None:
                         stream = await open_stream(messages)
 
                     tool_calls_dict = {}
@@ -647,31 +665,11 @@ async def main():
                         # Agrégation des chunks d'outils (Streaming de l'appel d'outil)
                         if getattr(delta, "tool_calls", None):
                             tui_app.append_output(trace.close(time.monotonic()))
-                            for tc_chunk in delta.tool_calls:
-                                idx = tc_chunk.index
-                                if idx not in tool_calls_dict:
-                                    tool_calls_dict[idx] = {
-                                        "id": getattr(tc_chunk, "id", "") or "",
-                                        "type": "function",
-                                        "function": {
-                                            "name": getattr(tc_chunk.function, "name", "") or "",
-                                            "args_buffer": [getattr(tc_chunk.function, "arguments", "") or ""]
-                                        }
-                                    }
-                                else:
-                                    if getattr(tc_chunk, "id", None): tool_calls_dict[idx]["id"] = tc_chunk.id
-                                    if getattr(tc_chunk.function, "name", None): tool_calls_dict[idx]["function"]["name"] += tc_chunk.function.name
-                                    if getattr(tc_chunk.function, "arguments", None): tool_calls_dict[idx]["function"]["args_buffer"].append(tc_chunk.function.arguments)
+                            merge_tool_chunks(tool_calls_dict, delta.tool_calls)
 
                         if chunk.choices[0].finish_reason:
                             finish_reason = chunk.choices[0].finish_reason
 
-                    # Clôture du buffer de chaînes d'arguments pour les outils
-                    for tc in tool_calls_dict.values():
-                        if "args_buffer" in tc["function"]:
-                            tc["function"]["arguments"] = "".join(tc["function"]["args_buffer"])
-                            del tc["function"]["args_buffer"]
-                    
                     tool_calls = list(tool_calls_dict.values())
 
                     tui_app.append_output(trace.close(time.monotonic()))  # flux sans contenu ni outil
@@ -679,16 +677,7 @@ async def main():
                     tui_app.append_output(f"\n── Tour {turn_count}/{MAX_TOOL_ITERATIONS} · finish_reason={finish_reason} ──\n")
 
                     if tool_calls and finish_reason == "tool_calls":
-                        # La réflexion du pas d'outil revient dans l'historique du tour : les templates
-                        # (Qwen3.5, LFM3, Gemma 4) la rendent après le dernier message utilisateur, comme
-                        # à l'entraînement. Sans elle, le pas suivant relance un outil 5-6 % du temps
-                        # (souvent un 2e get_from_memory) : LLM_RESEARCH, eval_gen.py suivi.
-                        messages.append({
-                            "role": "assistant",
-                            "content": collected_content or None,
-                            **({"reasoning_content": trace.text} if trace.text else {}),
-                            "tool_calls": tool_calls
-                        })
+                        messages.append(assistant_message(collected_content, trace.text, tool_calls))
 
                         # Un début de phrase sans ponctuation (« Attends, je te la chante ») passe
                         # avant le son qu'il annonce.
@@ -698,7 +687,8 @@ async def main():
                             sequence += 1
 
                         results, sequence = await execute_tool_calls(
-                            tool_calls, sequence, turn_start, correlation_id)
+                            tool_calls, sequence, turn_start, correlation_id,
+                            await draft.foreseen() if draft is not None and turn_count == 1 else None)
                         if results is None:  # stay silent
                             # Contenu vide : l'hippocampe n'écrit rien, mais l'accusé garantit que
                             # le message utilisateur est écrit quand la préchauffe relit l'historique.

@@ -255,7 +255,9 @@ to the lobe_frontal (subscriber: `lobe_frontal`). The lobe_frontal can start the
 - An empty text gives no message.
 - **The draft turn of the lobe_frontal.** The lobe_frontal starts a draft only if no turn is active,
   no message waits, the inference slot is free and no other person holds the floor. A draft has no
-  side effect: no publication, no history, no tool. The turn of the final `cortex.prompt` takes the
+  side effect: no publication of an answer, no history, no change of the mood or the memory. It can
+  send one read, `hippocampe.rag.query`, when the draft calls `get_from_memory`: thus this request
+  can come before the final message, or with no final message. The turn of the final `cortex.prompt` takes the
   result only with the same `prompt`, `channel` and `origin`, with no skipped message. Its
   fragments carry the `correlation_id` of the final message. A draft with no final message dies
   after 5 s. `LLM_DRAFT_TURNS=false` stops the draft turns.

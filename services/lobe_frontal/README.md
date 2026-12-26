@@ -75,13 +75,20 @@ comes approximately 450 ms later. In approximately 70 % of the cases, its text i
 
 - **Start:** a draft starts only if no turn is active, no message waits, the inference slot is free
   and no other person holds the floor. A newer draft replaces the former one.
-- **No side effect:** a draft publishes nothing, writes no history, runs no tool and shows nothing
-  in the TUI. It waits for its own `hippocampe.context.ready` (0.5 s), sends the same request as a
+- **No side effect:** a draft publishes no answer, writes no history, changes no mood and no memory,
+  and shows nothing in the TUI. It waits for its own `hippocampe.context.ready` (0.5 s), sends the same request as a
   normal turn, and keeps the chunks in memory. It holds the inference slot.
 - **Adoption:** the turn uses the draft only if the final message has the same `prompt`, `channel`
   and `origin`, has no image, audio or `source`, did not wait behind a turn, and no message was
   skipped. The turn reads the chunks of the draft as its first inference step. The fragments carry
-  the `correlation_id` of the final message. The tools run only now.
+  the `correlation_id` of the final message. The tools with an effect run only now.
+- **Second step:** a tool call needs a second inference. The draft starts it early when it knows the
+  result of each tool with no effect (`foresee_tool` in `main.py`): it reads the memory for
+  `get_from_memory`, and it uses the fixed answer of `set_mood`. The turn then runs `set_mood` for
+  real, and it uses the memory that the draft read. It takes the second stream only if its messages
+  are strictly the same. If not, it closes this stream and starts its own. `save_to_memory`,
+  `play_sound` and `stay_silent` stop the draft at its first step. See
+  `docs/audits/tool-turn-latency-2026-12-26.md`.
 - **Cancellation:** in all other cases, the service closes the HTTP stream of the draft before the
   normal inference starts, thus llama-server frees its slot. A draft with no final message dies
   after 5 s.
