@@ -5,7 +5,7 @@ status: amelioration-continue
 service: lobe_frontal
 priority: haute
 created: 2026-09-12
-updated: 2026-09-12
+updated: 2026-12-26
 ---
 
 Axe de veille permanente : ce ticket ne se ferme jamais. Un nouveau modèle sort, on l'essaie, on
@@ -13,16 +13,21 @@ note le résultat ici.
 
 ## État actuel
 
-- Modèle : Gemma-4 12B it, quantification QAT `UD-Q4_K_XL`, servi par `llama-server`.
-- Décodage spéculatif : modèle de brouillon MTP Gemma-4 12B, 4 jetons au plus par passe.
-- Contexte de 15 000 jetons, cache clés/valeurs en `q8_0`, toutes les couches sur le GPU.
-- Une seule requête à la fois (`--parallel 1`), attention flash active, projecteur multimodal chargé.
+- Modèle : Qwen3.5 4B affiné pour Aletheia (LoRA, puis DPO tour 2, puis 200 pas de RL, « rl2 »),
+  quantification `Q4_K_M`, servi par `llama-server` (entrée `llama-server-aletheia-qwen-dpo` de
+  `services/terminal`).
+- Décodage spéculatif : tête MTP du modèle, réentraînée, 4 jetons au plus par passe.
+- Contexte de 32 768 jetons, toutes les couches sur le GPU, attention flash active.
+- Une seule requête à la fois (`--parallel 1`).
+- Température 0,1 et `top_p` 0,95, dans le `.env` de `lobe_frontal`.
+- Gemma-4 12B reste dans `services.toml` (entrée `llama-server`) : les profils du terminal la
+  lancent encore.
 
 ## Cible
 
 - Temps jusqu'au premier jeton **sous 200 ms**, mesuré par `services/benchmark`.
-- Les quatre outils — `save_to_memory`, `get_from_memory`, `stay_silent`, `set_mood` — appelés de
-  façon fiable à la température de production, pas seulement une fois sur cinq.
+- Les cinq outils — `save_to_memory`, `get_from_memory`, `stay_silent`, `set_mood`, `play_sound` —
+  appelés de façon fiable à la température de production, pas seulement une fois sur cinq.
 - Réponse en français, sans fuite de balise XML du prompt système.
 - Le modèle partage 16 Go de VRAM avec `io_voix` et `io_oreilles` : un modèle qui tient la latence
   mais prend toute la carte ne passe pas.
@@ -39,4 +44,7 @@ Ne jamais mesurer une latence à la main.
 
 | Date | Modèle essayé | Mesure | Verdict |
 |---|---|---|---|
-| 2026-09-12 | Gemma-4 12B QAT + brouillon MTP | référence en service | retenu |
+| 2026-09-12 | Gemma-4 12B QAT + brouillon MTP | référence en service | retenu, remplacé depuis |
+| 2026-12-04 | Qwen3.5 4B Aletheia DPO tour 2 + tête MTP d'origine | 196 → 278 jetons/s (n-max 2), +0,4 Go de VRAM | retenu |
+| 2026-12-04 | Même modèle, tête MTP réentraînée | 304 jetons/s (n-max 4), contre 254 avec la tête d'origine et 182 sans MTP, sur 60 tours | retenu |
+| 2026-12-08 | Qwen3.5 4B Aletheia rl2 (DPO tour 2 + 200 pas GRPO) | bonne action 85 % contre 77 % pour le DPO ; `get_from_memory` 80 % contre 74 % ; `stay_silent` 83 % contre 93 % | retenu |
