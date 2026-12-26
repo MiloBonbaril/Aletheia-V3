@@ -31,6 +31,15 @@ the console, because it is an interactive editor. Start it in your own terminal.
 4. Type `:c` or `:clear` to erase the local buffer. The service sends nothing.
 5. Type `:q` or `:quit` to stop the service.
 
+## 🧪 Tests
+
+```bash
+pytest tests/
+```
+
+The tests type lines into the service with a fake bus. They cover the commands, a message of several
+lines, a failed send, a missing NATS server and the display of an answer. They need no server.
+
 ## 🔌 NATS interface
 
 - **Publishes on:** `io.user.msg.text`

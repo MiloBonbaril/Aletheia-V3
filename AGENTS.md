@@ -240,12 +240,17 @@ docker compose down
 
 ### Tests
 
-There is no repository-level test runner, no linter and no formatter. Some services have their own
-tests, and they cover the pure functions only. `io_text` and `io_oreilles` have no Python test; the
-Rust tests of `io_oreilles` are in `src/`:
+There is no repository-level test runner, no linter and no formatter. Each service has its own
+tests. They need no bus, no database, no model and no GPU. The Rust tests are in `src/`. The tests of
+the `cortex` start their own fake NATS server on a free port. A test must never connect to
+`localhost:4222`: on the machine of production, that is the live bus.
+
+`.github/workflows/ci.yml` runs all the tests on each push to `main` and on each pull request. It
+installs each service from its own `requirements.txt`: add each new import there, because `venv/`
+hides a missing package.
 
 ```bash
-cd services/<name> && pytest tests/     # benchmark, io_discord, io_voix, io_yeux, limbic, lobe_frontal, hippocampe
+cd services/<name> && pytest tests/     # benchmark, hippocampe, io_discord, io_text, io_voix, io_yeux, limbic, lobe_frontal
 cd services/cortex && cargo test        # cortex (also io_oreilles)
 cd services/terminal && ../../venv/bin/python -m pytest tests/   # terminal
 ```

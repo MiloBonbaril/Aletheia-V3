@@ -56,6 +56,11 @@ The tests cover the pure functions: the label of the interaction source, the cha
 construction of the prompt text for a voice message with or without a speaker name, and the event of
 a draft or final transcript.
 
+The tests of the bus start `start()` with the client of a fake NATS server, on a free port. They send
+a message on an input topic, and they read what the cortex publishes: a text message, a draft and its
+final, a proactive trigger, a raw audio message and a bad message. They also cover the life of a
+session. They never connect to `localhost:4222`.
+
 ## 🔌 NATS interface
 
 - **Subscribes to:** `io.user.msg.text`, `io.user.speak`, `io.user.speak.draft`,

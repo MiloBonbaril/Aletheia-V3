@@ -7,3 +7,4 @@ mistralai
 httpx
 textual
 rich
+numpy  # synth/ only

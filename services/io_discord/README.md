@@ -99,7 +99,7 @@ does not start a process.
 pytest tests/
 ```
 
-The tests cover the voice cog, the audio bridge and the presence cog.
+The tests cover the voice cog, the audio bridge, the presence cog and the bets cog.
 
 ## 🔌 NATS interface
 

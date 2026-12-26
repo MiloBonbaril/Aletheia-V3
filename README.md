@@ -223,10 +223,11 @@ docker compose down
 
 ## Tests
 
-There is no repository-level test runner. Some services have their own tests:
+There is no repository-level test runner. Each service has its own tests. They need no server and no
+GPU. `.github/workflows/ci.yml` runs them on each push to `main` and on each pull request:
 
 ```bash
-cd services/<name> && pytest tests/     # io_discord, io_voix, io_yeux, limbic, lobe_frontal, hippocampe
+cd services/<name> && pytest tests/     # benchmark, hippocampe, io_discord, io_text, io_voix, io_yeux, limbic, lobe_frontal
 cd services/cortex && cargo test        # cortex (also io_oreilles)
 cd services/terminal && ../../venv/bin/python -m pytest tests/   # terminal
 ```

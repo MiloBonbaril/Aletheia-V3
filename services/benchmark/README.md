@@ -98,7 +98,8 @@ timeout of 15 s with a partial report.
 ../../venv/bin/python -m pytest tests/
 ```
 
-The tests cover the matching of an event to its flow (`match_transaction`).
+The tests cover the matching of an event to its flow (`match_transaction`), the load of a graph, the
+filter of a step and the format of a duration.
 
 ## Channels
 

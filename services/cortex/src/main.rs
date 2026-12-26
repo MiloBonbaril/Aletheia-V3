@@ -379,23 +379,9 @@ async fn run_dispatcher_worker(
     warn!("Cortex Dispatcher worker loop terminated.");
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // 1. Initialiser le tracing (Observabilité industrielle)
-    let subscriber = FmtSubscriber::builder()
-        .with_max_level(Level::INFO)
-        .finish();
-    tracing::subscriber::set_global_default(subscriber).expect("tracing init failed");
-
-    info!("🚀 Initializing Cortex Hub Runtime (Chaos Optimized)...");
-
-    // 2. NATS Connection (Résilience implicite via loop interne)
-    let nats_client = async_nats::ConnectOptions::new()
-        .name("cortex")
-        .connect("nats://localhost:4222")
-        .await?;
-    info!("✅ Cortex connected to the NATS nervous system.");
-
+/// Démarre l'acteur et tous les abonnements sur un client NATS connecté ; rend la tâche de l'acteur.
+/// Séparé de `main` pour les tests, qui donnent le client d'un faux serveur.
+async fn start(nats_client: Client) -> Result<tokio::task::JoinHandle<()>, Box<dyn std::error::Error>> {
     // 3. Backpressure & Rate Limiting (MPSC channel lock-free borné)
     let (tx, rx) = mpsc::channel::<EventEnvelope>(1000); 
     let active_sessions = Arc::new(dashmap::DashMap::new());
@@ -570,6 +556,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
+    Ok(dispatcher_handle)
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // 1. Initialiser le tracing (Observabilité industrielle)
+    let subscriber = FmtSubscriber::builder()
+        .with_max_level(Level::INFO)
+        .finish();
+    tracing::subscriber::set_global_default(subscriber).expect("tracing init failed");
+
+    info!("🚀 Initializing Cortex Hub Runtime (Chaos Optimized)...");
+
+    // 2. NATS Connection (Résilience implicite via loop interne)
+    let nats_client = async_nats::ConnectOptions::new()
+        .name("cortex")
+        .connect("nats://localhost:4222")
+        .await?;
+    info!("✅ Cortex connected to the NATS nervous system.");
+
+    let dispatcher_handle = start(nats_client.clone()).await?;
+
     // 7. Graceful Shutdown
     tokio::signal::ctrl_c().await?;
     info!("🛑 SIGINT/CTRL+C received. Commencing graceful shutdown of Cortex...");
@@ -581,4 +589,219 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     info!("📴 Cortex Hub safely powered down.");
     
     Ok(())
+}
+
+/// Le contrat du bus, de bout en bout : un message entre par un sujet, on regarde ce qui sort.
+#[cfg(test)]
+mod bus_tests {
+    use super::*;
+    use serde_json::{json, Value};
+    use std::{sync::Mutex, time::Duration};
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+        net::TcpListener,
+        sync::watch,
+    };
+
+    /// Un faux serveur NATS sur un port libre. Jamais `localhost:4222` : sur la machine de
+    /// production, un message de test y ferait parler Aletheia et entrerait dans sa mémoire.
+    struct FakeBus {
+        client: Client,
+        out: mpsc::UnboundedSender<Vec<u8>>,
+        subscriptions: Arc<Mutex<Vec<(String, String)>>>, // (sujet, sid)
+        count: watch::Receiver<usize>,
+        published: mpsc::UnboundedReceiver<(String, Value)>,
+    }
+
+    impl FakeBus {
+        async fn new() -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let (out, mut to_write) = mpsc::unbounded_channel::<Vec<u8>>();
+            let (publish, published) = mpsc::unbounded_channel();
+            let (counter, count) = watch::channel(0);
+            let subscriptions = Arc::new(Mutex::new(Vec::new()));
+            let (replies, subs) = (out.clone(), subscriptions.clone());
+            tokio::spawn(async move {
+                let (read, mut write) = listener.accept().await.unwrap().0.into_split();
+                let info = json!({"server_id": "test", "server_name": "test", "version": "2.10.0", "go": "",
+                                  "host": "127.0.0.1", "port": address.port(), "headers": true,
+                                  "max_payload": 1_048_576, "proto": 1});
+                write.write_all(format!("INFO {info}\r\n").as_bytes()).await.unwrap();
+                tokio::spawn(async move {
+                    while let Some(bytes) = to_write.recv().await {
+                        if write.write_all(&bytes).await.is_err() { break; }
+                    }
+                });
+                let (mut read, mut line) = (BufReader::new(read), String::new());
+                while read.read_line(&mut line).await.unwrap_or(0) > 0 {
+                    let words: Vec<&str> = line.split_whitespace().collect();
+                    match words.first().copied() {
+                        Some("PING") => { let _ = replies.send(b"PONG\r\n".to_vec()); }
+                        Some("SUB") => {
+                            let mut subs = subs.lock().unwrap();
+                            subs.push((words[1].to_string(), words[words.len() - 1].to_string()));
+                            counter.send_replace(subs.len());
+                        }
+                        Some("PUB") => {
+                            let mut body = vec![0; words[words.len() - 1].parse::<usize>().unwrap() + 2];
+                            read.read_exact(&mut body).await.unwrap();
+                            body.truncate(body.len() - 2);
+                            let _ = publish.send((words[1].to_string(), serde_json::from_slice(&body).unwrap()));
+                        }
+                        _ => {}
+                    }
+                    line.clear();
+                }
+            });
+            let client = async_nats::connect(address.to_string()).await.unwrap();
+            Self { client, out, subscriptions, count, published }
+        }
+
+        /// Un cortex complet, ses cinq abonnements en place.
+        async fn with_cortex() -> Self {
+            let mut bus = Self::new().await;
+            start(bus.client.clone()).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(5), bus.count.wait_for(|n| *n == 5)).await
+                .expect("le cortex s'abonne à cinq sujets").unwrap();
+            bus
+        }
+
+        fn deliver(&self, subject: &str, body: impl AsRef<[u8]>) {
+            let body = body.as_ref();
+            for (pattern, sid) in self.subscriptions.lock().unwrap().iter() {
+                if pattern == subject || pattern.strip_suffix('>').is_some_and(|p| subject.starts_with(p)) {
+                    let mut message = format!("MSG {subject} {sid} {}\r\n", body.len()).into_bytes();
+                    message.extend_from_slice(body);
+                    message.extend_from_slice(b"\r\n");
+                    self.out.send(message).unwrap();
+                }
+            }
+        }
+
+        async fn next(&mut self) -> (String, Value) {
+            tokio::time::timeout(Duration::from_secs(5), self.published.recv()).await
+                .expect("une publication attendue").unwrap()
+        }
+
+        /// Les trois publications d'une interaction : (prompt, contexte, interaction).
+        async fn interaction(&mut self) -> (Value, Value, Value) {
+            let mut found = std::collections::HashMap::new();
+            for _ in 0..3 {
+                let (subject, body) = self.next().await;
+                found.insert(subject, body);
+            }
+            (found.remove("cortex.prompt").unwrap(), found.remove("hippocampe.context.build").unwrap(),
+             found.remove("cortex.interaction.started").unwrap())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_text_message_asks_for_the_answer_and_its_context_with_one_correlation_id() {
+        let mut bus = FakeBus::with_cortex().await;
+        bus.deliver("io.user.msg.text", r#"{"text": "Milo: salut"}"#);
+        let (prompt, context, started) = bus.interaction().await;
+        let id = prompt["correlation_id"].as_str().unwrap();
+        assert!(Uuid::parse_str(id).is_ok());
+        // Ni `images`, ni `audio`, ni `source` : les champs vides ne partent pas.
+        assert_eq!(prompt, json!({"prompt": "Milo: salut", "correlation_id": id, "channel": "text", "origin": "text"}));
+        assert_eq!(context, json!({"prompt": "Milo: salut", "correlation_id": id, "n_history": 20}));
+        assert_eq!(started, json!({"correlation_id": id, "source": "user"}));
+    }
+
+    #[tokio::test]
+    async fn a_text_message_keeps_its_images_and_the_channel_it_asks_for() {
+        let mut bus = FakeBus::with_cortex().await;
+        bus.deliver("io.user.msg.text", r#"{"text": "regarde", "images": ["https://x/a.png"], "channel": "broadcast"}"#);
+        let (prompt, ..) = bus.interaction().await;
+        assert_eq!(prompt["images"], json!(["https://x/a.png"]));
+        assert_eq!((&prompt["channel"], &prompt["origin"]), (&json!("broadcast"), &json!("text")));
+    }
+
+    #[tokio::test]
+    async fn a_text_message_that_is_not_json_is_the_prompt_itself() {
+        let mut bus = FakeBus::with_cortex().await;
+        bus.deliver("io.user.msg.text", "salut");
+        assert_eq!(bus.interaction().await.0["prompt"], "salut");
+    }
+
+    #[tokio::test]
+    async fn a_draft_starts_no_interaction_and_its_final_has_the_same_prompt() {
+        let mut bus = FakeBus::with_cortex().await;
+        let transcript = r#"{"text": "salut ça va", "speaker": "Alice"}"#;
+        bus.deliver("io.user.speak.draft", transcript);
+        bus.deliver("io.user.speak", transcript);
+
+        let (subject, draft) = bus.next().await;
+        assert_eq!(subject, "cortex.prompt.draft");
+        let (subject, context) = bus.next().await;
+        assert_eq!(subject, "hippocampe.context.build");
+        assert_eq!(context["correlation_id"], draft["correlation_id"]);
+        // La publication suivante appartient au final : le brouillon n'a rien annoncé d'autre.
+        let (last, _, started) = bus.interaction().await;
+        for prompt in [&draft, &last] {
+            assert_eq!(prompt["prompt"], "Alice: salut ça va");
+            assert_eq!((&prompt["channel"], &prompt["origin"]), (&json!("voice"), &json!("voice")));
+        }
+        assert_ne!(draft["correlation_id"], last["correlation_id"]);
+        assert_eq!(started["correlation_id"], last["correlation_id"]);
+    }
+
+    #[tokio::test]
+    async fn a_proactive_trigger_is_spoken_and_keeps_its_source() {
+        let mut bus = FakeBus::with_cortex().await;
+        bus.deliver("limbic.proactive.trigger", r#"{"prompt": "Parle du chat."}"#);
+        let (prompt, _, started) = bus.interaction().await;
+        assert_eq!((&prompt["channel"], &prompt["source"]), (&json!("voice"), &json!("proactive")));
+        assert_eq!(started["source"], "proactive");
+    }
+
+    #[tokio::test]
+    async fn raw_audio_goes_through_with_the_name_of_the_speaker() {
+        let mut bus = FakeBus::with_cortex().await;
+        bus.deliver("io.user.speak.raw", r#"{"audio": "UklGRg==", "speaker": "Alice"}"#);
+        let (prompt, ..) = bus.interaction().await;
+        assert_eq!((&prompt["prompt"], &prompt["audio"]), (&json!("Alice said (voice):"), &json!("UklGRg==")));
+        assert_eq!(prompt["channel"], "voice");
+    }
+
+    #[tokio::test]
+    async fn a_bad_message_is_dropped_and_the_next_one_still_passes() {
+        let mut bus = FakeBus::with_cortex().await;
+        for (subject, body) in [("io.user.speak", "pas du json"), ("io.user.speak", r#"{"text": "  "}"#),
+                                ("io.user.speak.raw", "{}"), ("lobe.fragment_stream", "{"),
+                                ("io.user.inconnu", r#"{"text": "x"}"#)] {
+            bus.deliver(subject, body);
+        }
+        bus.deliver("io.user.speak", r#"{"text": "toujours là"}"#);
+        assert_eq!(bus.interaction().await.0["prompt"], "toujours là");
+    }
+
+    #[tokio::test]
+    async fn a_session_opens_on_a_prompt_and_closes_on_the_last_fragment() {
+        let prompt = |draft| EventPayload::PromptInbound {
+            text: "salut".into(), images: vec![], audio: None, source: None,
+            channel: "voice".into(), origin: "voice", draft,
+        };
+        let fragment = |is_last| EventPayload::LobeFragment { sequence: 0, text: "Oui.".into(), is_last };
+        for (events, open, fragments) in [
+            (vec![prompt(true)], false, 0), // un brouillon n'est pas une interaction
+            (vec![prompt(false)], true, 0),
+            (vec![prompt(false), fragment(false)], true, 1),
+            (vec![prompt(false), fragment(false), fragment(true)], false, 0),
+            (vec![fragment(true)], false, 0), // une réponse sans session connue
+        ] {
+            let bus = FakeBus::new().await;
+            let (tx, rx) = mpsc::channel(10);
+            let dispatcher = CortexDispatcher::new(bus.client.clone(), tx);
+            let sessions = dispatcher.active_sessions.clone();
+            for event in events {
+                dispatcher.process_envelope(Uuid::new_v4(), "s", event).await;
+            }
+            drop(dispatcher); // ferme la file : l'acteur la vide, puis s'arrête
+            run_dispatcher_worker(rx, bus.client.clone(), sessions.clone()).await;
+            assert_eq!(sessions.contains_key("s"), open);
+            assert_eq!(sessions.get("s").map_or(0, |s| s.total_fragments), fragments);
+        }
+    }
 }

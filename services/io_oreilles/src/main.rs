@@ -202,6 +202,20 @@ mod tests {
         .unwrap();
         assert_eq!(json, r#"{"text":"bonjour","speaker":"Milo"}"#);
     }
+
+    #[test]
+    fn wav_header_matches_its_samples() {
+        let wav = create_wav_data(&[0.0, 1.0, -1.0, 2.0]);
+        assert_eq!(wav.len(), 44 + 4 * 2);
+        assert_eq!((&wav[0..4], &wav[8..16], &wav[36..40]), (&b"RIFF"[..], &b"WAVEfmt "[..], &b"data"[..]));
+        let u32_at = |i: usize| u32::from_le_bytes(wav[i..i + 4].try_into().unwrap());
+        let i16_at = |i: usize| i16::from_le_bytes(wav[i..i + 2].try_into().unwrap());
+        assert_eq!((u32_at(4), u32_at(40)), (36 + 8, 8)); // tailles : fichier, données
+        assert_eq!((i16_at(20), i16_at(22), i16_at(34)), (1, 1, 16)); // PCM, mono, 16 bits
+        assert_eq!((u32_at(24), u32_at(28), i16_at(32)), (16_000, 32_000, 2)); // Hz, octets/s, bloc
+        // Un échantillon hors bornes sature, il ne replie pas.
+        assert_eq!([i16_at(44), i16_at(46), i16_at(48), i16_at(50)], [0, i16::MAX, i16::MIN, i16::MAX]);
+    }
 }
 
 fn create_wav_data(samples: &[f32]) -> Vec<u8> {

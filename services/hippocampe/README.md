@@ -134,7 +134,8 @@ pytest tests/
 
 The tests cover the removal of the audio blobs from the history, and `rag_manager.py` with a fake
 encoder and a fake Qdrant client: the thresholds, the prefixes, the dimension checks at the start,
-and the encoder and Qdrant failures. They need no server.
+and the encoder and Qdrant failures. They also cover the write of a message, with a fake session. They
+need no server.
 
 ## 🔌 NATS interface
 
