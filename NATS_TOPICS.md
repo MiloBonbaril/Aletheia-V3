@@ -111,8 +111,10 @@ NATS `max_payload` limit.
 #### `io.user.voice.activity`
 
 A speaker takes the floor or gives it back. `io_oreilles` publishes it from the VAD of each speaker,
-with the local microphone and with `--discord`. The `lobe_frontal` keeps the set of the speakers
-that speak: the floor is free when the set is empty.
+with the local microphone and with `--discord`. The `lobe_frontal` counts the open turns of
+each speaker: the floor is free when no speaker has an open turn. The count is necessary, because
+the end of a turn waits for its transcription. Thus this end can come after the start of the next
+turn of the same speaker.
 
 - **Payload (JSON):**
   ```json

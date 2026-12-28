@@ -345,7 +345,7 @@ async def main():
     generating = False           # vrai du début d'un tour jusqu'à l'écriture de sa réponse
     current_turn: dict | None = None
     voice_seen: float | None = None  # dernier io.voice.speak.start ou .end, de n'importe quel tour
-    floor: set[str] = set()          # identifiants des locuteurs qui ont la parole (io.user.voice.activity)
+    floor: dict[str, int] = {}       # locuteur qui a la parole → ses tours ouverts (io.user.voice.activity)
     floor_names: dict[str, str] = {}  # identifiant → dernier pseudo connu, pour les logs
     floor_changed = asyncio.Event()  # aussi levé à l'arrivée d'un message
     freed: tuple[float, str | None] = (0.0, None)  # quand la parole s'est libérée, et par qui

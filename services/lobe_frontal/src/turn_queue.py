@@ -18,15 +18,19 @@ def voice_active(last_seen: float | None, now: float) -> bool:
     return last_seen is not None and now - last_seen <= VOICE_ACTIVE_WINDOW
 
 
-def apply_voice_activity(floor: set[str], event: dict) -> None:
-    """Met à jour l'ensemble des locuteurs qui ont la parole avec un `io.user.voice.activity`.
-    La parole est libre quand l'ensemble est vide. La clé est `speaker_id` : un pseudo change,
+def apply_voice_activity(floor: dict[str, int], event: dict) -> None:
+    """Met à jour le nombre de tours ouverts par locuteur avec un `io.user.voice.activity`.
+    La parole est libre quand `floor` est vide. On compte, parce que la fin d'un tour attend sa
+    transcription : elle peut arriver après le début du tour suivant du même locuteur. Une fin
+    sans début est ignorée. La clé est `speaker_id` : un pseudo change,
     l'identifiant Discord non. Le micro local n'a pas d'identifiant : il compte comme ""."""
     speaker = event.get("speaker_id") or ""
     if event.get("speaking"):
-        floor.add(speaker)
+        floor[speaker] = floor.get(speaker, 0) + 1
+    elif floor.get(speaker, 0) > 1:
+        floor[speaker] -= 1
     else:
-        floor.discard(speaker)
+        floor.pop(speaker, None)
 
 
 # Le message de la dernière personne à parler passe par le cortex (~1 ms) : il suit normalement

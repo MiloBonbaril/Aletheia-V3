@@ -26,6 +26,7 @@ import contextlib
 import logging
 import time
 from collections import deque
+from collections.abc import Collection
 
 from src import channels
 from src.tool_step import foresee_results, read_tool_step
@@ -50,7 +51,7 @@ def build_turn_messages(prompt_builder, data: dict, context: dict) -> tuple[str,
     return prompt, messages
 
 
-def other_speaker_has_floor(floor: set[str], names: dict[str, str], prompt: str) -> bool:
+def other_speaker_has_floor(floor: Collection[str], names: dict[str, str], prompt: str) -> bool:
     """Quelqu'un d'autre que l'auteur du brouillon a-t-il la parole ? L'auteur l'a encore : son
     tour n'est pas fini. Le cortex met son pseudo devant le texte. Le micro local ("") n'a qu'un
     locuteur."""
@@ -204,7 +205,7 @@ class DraftTurns:
     def alive(self) -> bool:
         return self.current is not None
 
-    def offer(self, data: dict, busy: bool, queued: bool, floor: set[str], names: dict[str, str]) -> None:
+    def offer(self, data: dict, busy: bool, queued: bool, floor: Collection[str], names: dict[str, str]) -> None:
         """Un `cortex.prompt.draft` arrive : on le lance si le moment le permet."""
         corr = data.setdefault("correlation_id", "")
         # Le cortex demande aussi le contexte d'un brouillon refusé : sa réponse est attendue.

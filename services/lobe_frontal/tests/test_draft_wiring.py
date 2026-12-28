@@ -494,3 +494,27 @@ def test_a_disabled_draft_turn_does_nothing(lobe, monkeypatch, caplog):
         assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
 
     play(lobe, monkeypatch, scenario)
+
+
+def test_a_late_end_of_speech_does_not_start_a_turn_while_the_speaker_talks(lobe, monkeypatch):
+    def activity(speaking):
+        return {"speaker_id": "1", "speaker": "Milo", "speaking": speaking}
+
+    async def scenario(bus, llm):
+        llm.scripts = [text("Oui.")]
+        await bus.emit("io.user.voice.activity", activity(True))
+        await bus.emit("io.user.voice.activity", activity(True))  # tour 2, avant la fin du tour 1
+        await bus.emit("cortex.prompt", message("f1", "Milo: un"))
+        await bus.emit("hippocampe.context.ready", {"correlation_id": "f1", "history": [], "rag_results": ""})
+        await bus.emit("io.user.voice.activity", activity(False))
+        assert llm.log == [] and fragments(bus) == []
+
+        await bus.emit("cortex.prompt", message("f2", "Milo: deux"))
+        await bus.emit("hippocampe.context.ready", {"correlation_id": "f2", "history": [], "rag_results": ""})
+        await bus.emit("io.user.voice.activity", activity(False))
+        # f1 est sauté : le worker redemande le contexte de f2, avec f1 dans l'historique.
+        await bus.emit("hippocampe.context.ready", {"correlation_id": "f2", "history": [], "rag_results": ""})
+        assert len(llm.streams) == 1
+        assert {f["correlation_id"] for f in bus.of("lobe.fragment_stream")} == {"f2"}
+
+    play(lobe, monkeypatch, scenario)

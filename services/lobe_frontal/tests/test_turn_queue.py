@@ -54,29 +54,39 @@ def test_the_voice_is_active_for_ten_minutes_after_a_speech_event():
 
 
 def test_the_floor_is_free_only_when_every_speaker_stopped():
-    floor: set[str] = set()
+    floor: dict[str, int] = {}
     apply_voice_activity(floor, {"speaker_id": "1", "speaker": "Feekgun", "speaking": True})
     apply_voice_activity(floor, {"speaker_id": "2", "speaker": "Vegeta", "speaking": True})
     apply_voice_activity(floor, {"speaker_id": "1", "speaker": "Feekgun", "speaking": False})
-    assert floor == {"2"}
+    assert floor == {"2": 1}
     apply_voice_activity(floor, {"speaker_id": "2", "speaker": "Vegeta", "speaking": False})
     apply_voice_activity(floor, {"speaker_id": "2", "speaker": "Vegeta", "speaking": False})  # fin en double
-    assert floor == set()
+    assert floor == {}
+
+
+def test_a_late_end_does_not_free_the_floor_of_the_next_turn():
+    # La fin du tour 1 attend sa transcription : elle arrive après le début du tour 2.
+    floor: dict[str, int] = {}
+    taken = []
+    for speaking in (True, True, False, False):
+        apply_voice_activity(floor, {"speaker_id": "1", "speaker": "Milo", "speaking": speaking})
+        taken.append(bool(floor))
+    assert taken == [True, True, True, False]
 
 
 def test_a_new_nickname_mid_sentence_keeps_the_same_speaker():
-    floor: set[str] = set()
+    floor: dict[str, int] = {}
     apply_voice_activity(floor, {"speaker_id": "1", "speaker": "Feekgun", "speaking": True})
     apply_voice_activity(floor, {"speaker_id": "1", "speaker": "Feek", "speaking": False})
-    assert floor == set()
+    assert floor == {}
 
 
 def test_the_local_microphone_counts_as_one_speaker():
-    floor: set[str] = set()
+    floor: dict[str, int] = {}
     apply_voice_activity(floor, {"speaking": True})
-    assert floor == {""}
+    assert floor == {"": 1}
     apply_voice_activity(floor, {"speaking": False})
-    assert floor == set()
+    assert floor == {}
 
 
 def voice(prompt, arrived, origin="voice", source=None):
